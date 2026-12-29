@@ -1182,11 +1182,11 @@ local function apply_spin_wave(n)
   return 1
 end
 
--- Joker cores (bit 1/2/4/8 → 13 Joker Seed / 22 Wildcard / 4 Ban Stamp / 29 Joker's Grin)
+-- Joker cores (bit 1/2/4/8 → 13 Joker Seed / 22 Wildcard / 04 Ban Stamp / 29 Joker's Grin)
 local JOKER_DEFS = {
   { bit = 1, id = "13", name = "Joker Seed" },
   { bit = 2, id = "22", name = "Wildcard" },
-  { bit = 4, id = "4",  name = "Ban Stamp" },
+  { bit = 4, id = "04", name = "Ban Stamp" },
   { bit = 8, id = "29", name = "Joker's Grin" },
 }
 
