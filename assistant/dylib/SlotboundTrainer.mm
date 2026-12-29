@@ -1,23 +1,23 @@
-// SlotboundTrainer v2 — GGGLHHH/slotbound-trainer 功能移植（iOS dylib，越狱注入）
+// SlotboundTrainer v2 — port of the GGGLHHH/slotbound-trainer features (iOS dylib, jailbreak injection)
 //
-// 架构：
-//   - 钩 love 静态符号表里的 lua_pushnumber（LC_SYMTAB 解析 + Dobby），
-//     在游戏主线程上把后端 Lua（trainer_lua.h 里的 sb_trainer_v2.lua）
-//     用 luaL_loadbuffer + lua_pcall 注进游戏 Lua 状态；后端自己包住
-//     love.update，每帧跑 tick。注入前是原版游戏，注入后才有辅助面板。
-//   - 面板是原生 UIKit 悬浮骰子按钮 + 三页分页面板（资源 / 老虎机 / 单位），
-//     和后端用文件桥通信：面板写 cheats_ui.lua，后端每 0.5s 轮询应用；
-//     后端每 1s 写回 cheats_status.lua，每 5s 写 cheats_catalog.txt。
-//   - 不改游戏文件，不依赖 JIT。
+// Architecture:
+//   - Hooks lua_pushnumber from love's static symbol table (LC_SYMTAB parsing + Dobby) and, on the
+//     game's main thread, injects the backend Lua (sb_trainer_v2.lua embedded in trainer_lua.h)
+//     into the game's Lua state with luaL_loadbuffer + lua_pcall; the backend wraps
+//     love.update itself and runs tick every frame. Stock game before injection, trainer panel only after it.
+//   - The panel is a native UIKit floating dice button + a three-tab panel (resources / slot machine / units)
+//     that talks to the backend through a file bridge: the panel writes cheats_ui.lua, the backend polls and applies it every 0.5s;
+//     the backend writes cheats_status.lua back every 1s and cheats_catalog.txt every 5s.
+//   - Does not modify game files and does not depend on JIT.
 //
-// 功能（GGGLHHH/slotbound-trainer）：
-//   资源：金币 / 旋转次数（spinsLeft）/ 水晶，显示、改值、加、锁定。
-//   老虎机：大奖模式，9 格同一兵种（W/A/S/M/H/D/J/random）。
-//   单位：星级、吸收 LV、基础属性（生命/攻击/攻速/射程）、
-//         主动技能冷却（最短 0.1 秒）、被动技能触发条件
-//         （charges / chance / internalCooldown），
-//         词条（32）、觉醒（12 候选）、刻印（33，等级 1-5，槽数可改）、物品（63）。
-//   注意：棱彩概率没有做（GGGLHHH 也没做：波次、基地血量、棱彩概率）。
+// Features (GGGLHHH/slotbound-trainer):
+//   Resources: gold / spins (spinsLeft) / essence: show, set, add, lock.
+//   Slot machine: jackpot mode, all 9 cells show the same unit type (W/A/S/M/H/D/J/random).
+//   Units: star rank, absorb LV, base stats (HP/attack/attack speed/range),
+//         active skill cooldown (0.1 s minimum), passive skill trigger conditions
+//         (charges / chance / internalCooldown),
+//         options (32), awakenings (12 candidates), imprints (33, level 1-5, slot count adjustable), items (63).
+//   Note: prism chance is not implemented (GGGLHHH does not have it either: waves, base HP, prism chance).
 //
 // Build: xcrun -sdk iphoneos clang++ -arch arm64 -dynamiclib -fobjc-arc \
 //        -framework Foundation -framework UIKit -framework CoreGraphics -lc++ \
@@ -40,8 +40,8 @@
 #include "dobby.h"
 #include "trainer_lua.h"
 
-// 面板版本号：CI 编译时用 -DSB_PANEL_VERSION="..." 注入（dylib 独立版本，
-// 不跟 game.love 版本走）；本地手工编译不传该 flag 时用这里的兜底值。
+// Panel version: injected by CI at compile time with -DSB_PANEL_VERSION="..." (the dylib is versioned
+// independently of game.love); local manual builds without that flag use the fallback below.
 #ifndef SB_PANEL_VERSION
 #define SB_PANEL_VERSION "panel-dev"
 #endif
@@ -71,7 +71,7 @@ static _Thread_local int t_running = 0;
 static BOOL g_backendInjected = NO;
 static BOOL g_hookReady = NO;
 
-// ---- 待执行的 Lua（UI 线程写，主线程 hook 里执行；v2 面板走文件桥，队列备用）----
+// ---- Pending Lua (written by the UI thread, executed in the main-thread hook; the v2 panel uses the file bridge, the queue is a backup) ----
 static NSMutableArray<NSString*> *g_luaQueue = nil;
 static NSLock *g_queueLock = nil;
 static void enqueue_lua(NSString *code) {
@@ -80,13 +80,13 @@ static void enqueue_lua(NSString *code) {
     [g_queueLock unlock];
 }
 
-// ---- 静态符号表解析（love 二进制保留完整 LC_SYMTAB）----
-// 注意：symoff/stroff 是文件偏移，必须经 __LINKEDIT 的 fileoff→vmaddr 换算成内存地址，
-// 不能直接 slide + symoff（那会读到错误位置，符号永远解析不到，hook 装不上）。
-// ---- 符号解析：不假设 image 0 就是 love ----
-// 之前直接对 _dyld_get_image_header(0) 走 load command，结果全部符号返回 NULL：
-// 要么 image 0 不是主程序，要么那一刻拿不到 header。这里改成遍历所有 image，
-// 按路径匹配 love 再解析；最后再退回 image 0。
+// ---- Static symbol table parsing (the love binary keeps its full LC_SYMTAB) ----
+// Note: symoff/stroff are file offsets and must be converted to memory addresses via __LINKEDIT's fileoff→vmaddr;
+// do not use slide + symoff directly (that reads the wrong place, symbols never resolve and the hook cannot be installed).
+// ---- Symbol resolution: do not assume image 0 is love ----
+// Walking the load commands of _dyld_get_image_header(0) directly used to return NULL for every symbol:
+// either image 0 is not the main program or the header is not available at that moment. So now all images are
+// iterated and matched against love by path before parsing; image 0 is only the last resort.
 static void* resolve_sym_in_header(const struct mach_header_64 *hdr, const char *name) {
     if (!hdr) return NULL;
     intptr_t slide = 0;
@@ -151,7 +151,7 @@ static void run_queued_lua(lua_State *L) {
     }
 }
 
-// 小探测：跑一段返回 boolean 的 Lua（不留栈），用来判断游戏是否已就绪。
+// Small probe: runs a piece of Lua that returns a boolean (leaves nothing on the stack), to tell whether the game is ready.
 static int lua_probe(lua_State *L, const char *code) {
     int top = g_lua_gettop(L);
     int st = g_luaL_loadbuffer(L, code, strlen(code), "=probe");
@@ -162,8 +162,8 @@ static int lua_probe(lua_State *L, const char *code) {
     return r;
 }
 
-// 把后端（trainer_lua.h 里的 sb_trainer_v2.lua）注进游戏 Lua 状态，只注一次。
-// 等游戏 main.lua 跑完、love.update 定义好再注，否则后端包不到 update。
+// Inject the backend (sb_trainer_v2.lua embedded in trainer_lua.h) into the game's Lua state, only once.
+// Wait until the game's main.lua has run and love.update is defined, otherwise the backend cannot wrap update.
 static void inject_backend(lua_State *L) {
     if (g_backendInjected) return;
     if (!lua_probe(L, "return type(love) == 'table' and type(love.update) == 'function'")) return;
@@ -175,7 +175,7 @@ static void inject_backend(lua_State *L) {
         const char *msg = g_lua_tolstring(L, -1, &len);
         NSLog(@"[SBTrainer] backend inject err: %s", msg ? msg : "?");
         g_lua_settop(L, top);
-        return; // 下次 hook 再试
+        return; // try again on the next hook call
     }
     g_lua_settop(L, top);
     g_backendInjected = YES;
@@ -196,13 +196,13 @@ static void hook_pushnumber(lua_State *L, double n) {
 }
 
 #pragma mark - Panel: file bridge + 3-tab UI
-// ---- 悬浮按钮图标（圆形橙色骰子，base64 PNG）----
+// ---- Floating button icon (round orange dice, base64 PNG) ----
 static NSString *kIconBase64 = @"iVBORw0KGgoAAAANSUhEUgAAAIQAAACECAYAAABRRIOnAAAFRUlEQVR4nO2dy7WdMAxFRVamqSBlpo5XZipIAWREFpcA/ulzZJ89zXpB2PvKAgsQIYQQQghpZ4sOwJN93/fev922bYmxmvIkRya+ldlEmeJkPAUokV2QtMEjSfBERjlSBZxBgieyyJEiyMwiXEEXAzo4bRH+fP3s/tsfv34rRoIrBmRQGiKMTH4tGpKgiQEVzIgIHgKUGBEERQyIIET6ZECQ4IkeORCkCA+gVQRkCZ5olSNSjFAhWmTIKMKVFjGipAg56GoiXEEWw12IWhlmFOFKrRieUnzzOpAIZbhSe56um3UeB6EIZVCyhXmGoAx1oGQLU9tqgl9dhDtqsoVVpjDLEJShn5pxscoUJkJQhnGipFAXgjLoESGF6jpUCo4i9FOqK7RqCrf7EJRhDK/xUxPiLTtQBh3exlFr6VARYqYWt8xozMOwEKwbfCmN56gUpjUEZbDBclyHhGDdEIdVPdEtBGWIx0IK1+1vgk+XEMwOOGhniea7W9EyaD8w40H0uLTcxfyuEo0DGUU4OGLPkD2bMkREdsgswhMRY1WbJVSKSsrQhtV5acxDtRDet6dnleHA+/xq5284Q1hkh9llOLA4z9H5qBKCm1dzUDOPVYXG038UnR3ujh+RXUbj8BzHUnFZvOxEzA5vA3j8m4cYKHG0sO/7/iZFdw0RlR1qj2t9za8ZB1ItkWovo/UkraRAicOCVyEQlwsyztu8dmWICON7j6kdK0ocVsdMtWQQex6F4HIxN0/z25whMhVIpH2+uGSQD9II0Xutrn2NjxKHFbdCsH5Yg7t5bsoQ0fVD66/M6leJEkctLfOWZsk4qB1c60lAiUObND2VZ956FD0nACUOTVIKcYAy6ChxaJBuySC2/JchPJthEJgp3b/x5+vn7Xld+yNSLxkjZGxu8WDJJQOlyQaR5YSYublFg+WEIO8sJUSm5pYolhKClKEQ5AMKQT6gEOSDpYSYvblFg6WEIGWWEyJbc4s3ywkhMm9ziwbLbm7N2Nyiwe1j4VFb4CtPRNTYXl8NsOSSQZ5JvWSgpHuUODRIKQRKcwtKHJqkWzJQmltQ4tCmSYho21GaW1DiqKVl3m6FsP7gOMHgbp7TLBkozS0ocViRRgjiQ7MQ0XUEaaN1vh6FYB0xN0/zyyWDfNAlRMSygdLcghKH1TFfheCyMScm77qOAKW5BSUOC7qFiHphN0pzi2Yc0Z+ZOFPc3Nq2bUN7CRlKcwtKHC2UyoChD6iIYNmdEe/xKwlRtWSwuJyDmnkcLiqRPv6RDcTsWi2Ed5aYXQrv83P9kCvyh0kRQf7wbZqPwc9QaEaNz5Qfg8/aoyiSK9N11QVRWYLco5UdRDpriLeDZPwFZ0ZTBpFkexnEnm4hmCXi0c4OIoMZglLEYSGDiPGSQSlssBzXYSFKNlIKXUrjOXpHWSVDcPMLA415UFsyWE/YY1U3nHG77KQUY3iNn3qqr+mu4t3MempE0Fyy1TNETXDMFnV4yyBitGRQinEiZBAxrCEoRT9RMogY1BBXaju2WVfU/0AsL/PNrzJqg189WyDIIOKQIc4wW/wPiggHrtvfzBafoMkg4pwhDlqeBJsxW7QI770tELoHsZoYyCL8O27EQc+0PjeaUYzWJTByszBciIOeB4qR5eipgxB2jcMDODPylDmCHCPFMIIMImBCHGi8fsBDEJUnpUBEOIAK5or2eylGJNG+FEYT4QAyqCtoLywZAVWEA+jgrmQWA12EgxRB3pFBjiwSnEkX8B1IcmSU4Ezq4J/wFCS7AFemOpkSI6LMNvGEEELIIH8BbTrFaMh7bJAAAAAASUVORK5CYII=";
 
-// ---- 全局状态 ----
+// ---- Global state ----
 static NSString *g_saveDir = nil;
 
-// 一次性操作 pending（写完 cheats_ui.lua 即清空）
+// Pending one-shot actions (cleared once cheats_ui.lua has been written)
 static long long g_coinSet = 0;
 static long long g_waveSet = 0;
 static long long g_coinAdd = 0;
@@ -212,11 +212,11 @@ static long long g_jungsuSet = 0;
 static long long g_originiteSet = 0;
 static long long g_originiteAdd = 0;
 static NSString *g_runLua = nil;
-static NSString *g_cmd = nil;     // 命名命令
-static NSString *g_arg = nil;     // 命令参数（Lua 字面量）
+static NSString *g_cmd = nil;     // named command
+static NSString *g_arg = nil;     // command argument (Lua literal)
 static NSString *g_arg2 = nil;
 
-// 持续状态
+// Persistent state
 static BOOL g_lockCoins = NO;
 static long long g_lockTarget = 0;
 static BOOL g_lockSpins = NO;
@@ -227,13 +227,13 @@ static BOOL g_lockOriginite = NO;
 static long long g_lockOriginiteTarget = 0;
 static NSString *g_jackpot = nil;
 
-// 实时状态（游戏写回）
+// Live state (written back by the game)
 static long long g_lastCoins = 0;
 static long long g_lastWave = -1;
 static long long g_lastSpins = 0;
 static long long g_lastJungsu = 0;
 static long long g_lastOriginite = 0;
-// 老虎机页：核心添加（滚轮选一个 → 添加；或一键全加）
+// Slot machine page: adding cores (pick one on the wheel → add; or add all at once)
 static UIPickerView *g_corePicker = nil;
 static NSMutableArray *g_cores = nil;      // @{id, name, rarity}
 static UILabel *g_coreLabel = nil;
@@ -247,9 +247,9 @@ static long long g_unitRank = 0;
 static long long g_unitAbsorb = 0;
 static long long g_imprintSlots = 0;
 
-// 技能状态（游戏写回 cheats_status.lua 的 skill 行）
-//   主动："active|名字|基础秒|总倍率|游戏原倍率|是否自定义"
-//   被动："passive|名字|key:原值:现值;..."
+// Skill state (the skill line the game writes back to cheats_status.lua)
+//   Active:  "active|name|base seconds|total multiplier|game's own multiplier|customized?"
+//   Passive: "passive|name|key:original:current;..."
 static NSString *g_skillKind = nil;   // @"active" / @"passive" / @"none"
 static NSString *g_skillName = nil;
 static double g_skillBase = 0;
@@ -259,14 +259,14 @@ static NSMutableDictionary *g_skillParams = nil; // key -> @{@"base": NSNumber, 
 
 static NSInteger g_seq = 0;
 
-// 目录数据（读 cheats_catalog.txt）
+// Catalog data (read from cheats_catalog.txt)
 static NSMutableArray *g_options = nil;    // @{id, name}
 static NSMutableArray *g_imprints = nil;   // @{id, name, maxLevel}
 static NSMutableArray *g_items = nil;      // @{id, name, maxLevel}
 static NSMutableArray *g_awakenings = nil; // @{id, name, maxLevel=5}
 static UIPickerView *g_picker = nil;
 static UIPickerView *g_shopPicker = nil;
-static NSInteger g_pickerKind = 0;         // 0=词条 1=刻印 2=物品 3=觉醒
+static NSInteger g_pickerKind = 0;         // 0=options 1=imprints 2=items 3=awakenings
 
 // UI
 static UIWindow *g_win = nil;
@@ -278,7 +278,7 @@ static double g_totalDrag = 0;
 
 static UILabel *g_hookLabel = nil;
 static UILabel *g_coinLabel = nil;
-// 自定义数值输入框（资源 / 吸收等级 / 商店等级）
+// Custom value text fields (resources / absorb level / shop level)
 static UITextField *g_coinField = nil;
 static UITextField *g_waveField = nil;
 static UITextField *g_spinsField = nil;
@@ -288,7 +288,7 @@ static UITextField *g_absorbField = nil;
 static UITextField *g_shopLvField = nil;
 static UIView *g_pageShop = nil;
 static UILabel *g_shopInfoLabel = nil;
-// 四个页面各自一个滚动视图（原来共用一个，短页面也要跟着长页面滚）
+// One scroll view per page (they used to share one, so short pages scrolled as far as long ones)
 static UIScrollView *g_scrollRes = nil;
 static UIScrollView *g_scrollSlot = nil;
 static UIScrollView *g_scrollUnit = nil;
@@ -304,7 +304,7 @@ static UISwitch *g_jungsuLockSwitch = nil;
 static UISwitch *g_originiteLockSwitch = nil;
 static UISwitch *g_jackpotSwitch = nil;
 
-// ---- 新三页（抽奖 / 开关 / 存档）----
+// ---- Three new pages (draw / switches / save) ----
 static UIScrollView *g_scrollDraw = nil, *g_scrollSw = nil, *g_scrollSave = nil;
 static UIView *g_pageDraw = nil, *g_pageSw = nil, *g_pageSave = nil;
 static UIView *g_symRow = nil, *g_gradeRow = nil, *g_jokerRow = nil;
@@ -314,9 +314,9 @@ static BOOL g_jesterHero = NO;
 static long long g_jokerBits = 0;
 #define kSwCount 14
 static BOOL g_swOn[kSwCount] = { NO };
-static NSMutableDictionary *g_swViews = nil;   // tag -> UISwitch（多页共用，外部改动回刷）
-static NSMutableDictionary *g_applied = nil;   // 后端回写的生效状态（ap_*）
-static double g_lastTouchT = 0;                // 用户最后一次拨面板的时间
+static NSMutableDictionary *g_swViews = nil;   // tag -> UISwitch (shared by several pages, refreshed on external changes)
+static NSMutableDictionary *g_applied = nil;   // effective state written back by the backend (ap_*)
+static double g_lastTouchT = 0;                // when the user last touched the panel
 static double sb_now(void) { return [NSDate timeIntervalSinceReferenceDate]; }
 static NSString *swKey(int i) {
     static NSString *k[kSwCount] = {
@@ -328,9 +328,9 @@ static NSString *swKey(int i) {
 }
 static NSString *swLabel(int i) {
     static NSString *k[kSwCount] = {
-        @"无限金币", @"免费抽奖", @"必中大奖", @"每次必出英雄", @"基地无敌",
-        @"抽奖次数锁定", @"核心重掷不限", @"精粹锁定", @"开局超级加成",
-        @"单位容量 99", @"物品容量 99", @"商店刷新不限", @"战斗加速 ×2", @"自动下一波"
+        @"Infinite gold", @"Free spins", @"Always jackpot", @"Always a hero", @"Invincible base",
+        @"Lock spin count", @"Unlimited core rerolls", @"Lock essence", @"Super starting bonus",
+        @"Unit capacity 99", @"Item capacity 99", @"Unlimited shop rerolls", @"Battle speed ×2", @"Auto next wave"
     };
     return (i >= 0 && i < kSwCount) ? k[i] : @"";
 }
@@ -340,8 +340,8 @@ static int swIndex(NSString *name) {
 }
 static UILabel *g_skillLabel = nil;
 static UIView *g_cdRow = nil;
-static NSMutableArray *g_paramRows = nil;   // 3 个被动参数行 UIView
-static NSMutableArray *g_paramLabels = nil; // 3 个被动参数行 UILabel
+static NSMutableArray *g_paramRows = nil;   // 3 passive parameter rows (UIView)
+static NSMutableArray *g_paramLabels = nil; // 3 passive parameter rows (UILabel)
 static UILabel *g_slotsLabel = nil;
 static UIButton *g_replaceBtn = nil;
 static UIButton *g_deleteBtn = nil;
@@ -352,9 +352,9 @@ static UIView *g_pageUnit = nil;
 
 static const CGFloat kBtnSize = 44;
 
-// ---- save 目录定位 ----
-// 游戏存档在 Library/Application Support/slotbound_full（LÖVE iOS 的 save 目录，
-// 不是 Documents）。先按这个找，再在 Library 下递归找，最后才试 Documents。
+// ---- Locating the save directory ----
+// The game saves to Library/Application Support/slotbound_full (LÖVE's save directory on iOS,
+// not Documents). Look there first, then search Library recursively, and only then try Documents.
 static NSString *find_save_dir(void) {
     if (g_saveDir) return g_saveDir;
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -386,11 +386,11 @@ static NSString *find_save_dir(void) {
     return g_saveDir;
 }
 
-// ---- 文件写入 / 读取 ----
-// ---- 面板状态持久化（NSUserDefaults）----
-// 之前 g_swOn/g_jackpot 只在进程内有效：重启后面板显示全关，但 cheats_ui.lua 里
-// 还是上一次的配置，后端继续按旧值生效 —— 看起来就是「开关自己关了却还在起作用」。
-// 现在启动时恢复，每次 write_cheats 后落盘。
+// ---- File writing / reading ----
+// ---- Panel state persistence (NSUserDefaults) ----
+// g_swOn/g_jackpot used to live only in the process: after a restart the panel showed everything off, but cheats_ui.lua
+// still held the previous config and the backend kept applying it, which looked like "the switch turned itself off but still works".
+// Now the state is restored at launch and persisted after every write_cheats.
 static NSString *const kPanelStateKey = @"SBTrainerPanelState_v1";
 
 static void save_panel_state(void) {
@@ -412,7 +412,7 @@ static void save_panel_state(void) {
     (void)[ud synchronize];
 }
 
-// 旧版本（v1）用 14 项数组存，下标与现在不同：按名字迁移一次
+// Old versions (v1) stored a 14-entry array with different indices: migrate once by name
 static NSString *legacySwName(int i) {
     static NSString *k[14] = {
         @"coins_lock", @"free_spin", @"force_win", @"hero_always", @"basehp_lock",
@@ -458,8 +458,8 @@ static void load_panel_state(void) {
 }
 
 
-// ---- 后端补丁（面板下发，改后端逻辑不用动 game.love）----
-// 版本号变了就重写文件；后端检测到 mtime 变化会重载
+// ---- Backend patch (delivered by the panel, changes backend logic without touching game.love) ----
+// Rewrite the file when the version changes; the backend reloads it when it detects a new mtime
 static NSString *const kPatchVersion = @"11";
 static NSString *const kPatchLua =
     @"local ctx = ...\n"
@@ -479,7 +479,7 @@ static NSString *const kPatchLua =
      "      cs0._rerollDenyT = nil\n"
      "    end\n"
      "  end\n"
-     "  -- 跳波：面板输入第 N 波，点「设定」-> wave_set = N，这里只应用一次\n"
+     "  -- Wave jump: enter wave N in the panel and tap Set -> wave_set = N, applied only once here\n"
      "  if c.wave_set then\n"
      "    local n = tonumber(c.wave_set)\n"
      "    local sq = tonumber(c.seq) or 0\n"
@@ -532,13 +532,13 @@ static NSString *const kPatchLua =
      "    love.filesystem.write('patch_ok.txt', 'v10 ' .. os.date('%H:%M:%S'))\n"
      "  end\n"
      "end)\n"
-     "-- ==== 命运石白罩修复 ====\n"
-     "-- 根因：12 颗石的 shader 结尾 return vec4(<light>, 1.0)，alpha 写死 1.0。\n"
-     "-- 光柱/光斑是屏幕空间函数，石头不在场时值仍非零，于是整屏铺白。\n"
-     "-- 这些 shader 不走 love.graphics.newShader，而是 stone_slot_aura.shader\n"
-     "-- 用 upvalue 里的源码表编译后缓存进 shaders 表；所以直接替换缓存里的\n"
-     "-- Shader 对象：有 slotDist 的绑距离场，没有的压到 0.22。\n"
-     "-- stone_slot_aura 是延迟初始化的，用 tick 等到它就绪再打一次。\n"
+     "-- ==== Fate Stone white overlay fix ====\n"
+     "-- Root cause: the shaders of 12 stones end in return vec4(<light>, 1.0), with alpha hard-coded to 1.0.\n"
+     "-- Beams/glows are screen-space functions that stay non-zero without a stone, so the whole screen turns white.\n"
+     "-- These shaders do not go through love.graphics.newShader: stone_slot_aura.shader compiles them\n"
+     "-- from the source table in its upvalue and caches them in the shaders table; so replace the cached\n"
+     "-- Shader objects: those with slotDist follow the distance field, the others are reduced to 0.22.\n"
+     "-- stone_slot_aura is initialized lazily, so wait in tick until it is ready and patch once.\n"
      "local stoneDone = false\n"
      "M.add_tick(function()\n"
      "  if stoneDone then return end\n"
@@ -574,7 +574,7 @@ static void sb_write_patch(void) {
     if (!dir) return;
     NSString *p = [dir stringByAppendingPathComponent:@"trainer_patch.lua"];
     NSString *cur = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:NULL];
-    if ([cur isEqualToString:kPatchLua]) return;      // 没变就别写，省 IO
+    if ([cur isEqualToString:kPatchLua]) return;      // unchanged: do not write, saves IO
     [kPatchLua writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     NSLog(@"[SBTrainer] patch written v%@", kPatchVersion);
 }
@@ -604,19 +604,19 @@ static void write_cheats(void) {
     [s appendFormat:@"  cmd = %@,\n", g_cmd ? [NSString stringWithFormat:@"\"%@\"", g_cmd] : @"nil"];
     [s appendFormat:@"  arg = %@,\n", g_arg ?: @"nil"];
     [s appendFormat:@"  arg2 = %@,\n", g_arg2 ?: @"nil"];
-    // ---- 抽奖（并入老虎机页；符号锁定已由 jackpot 取代，不再输出 sym_lock）----
+    // ---- Draw (merged into the slot machine page; symbol lock replaced by jackpot, sym_lock is no longer written) ----
     [s appendFormat:@"  grade_lock = %ld,\n", (long)g_gradeLock];
     [s appendFormat:@"  luck_tier = %ld,\n", (long)g_luckTier];
     [s appendFormat:@"  spins_wave = %ld,\n", (long)g_spinsWave];
     [s appendFormat:@"  joker_bits = %lld,\n", g_jokerBits];
     [s appendFormat:@"  jester_hero = %d,\n", g_jesterHero ? 1 : 0];
-    // ---- 开关（13 项，分散到各页；金币/次数/精粹锁定沿用资源页原有开关）----
+    // ---- Switches (13 entries, spread over the pages; gold/spins/essence locks use the existing switches on the resources page) ----
     for (int i = 0; i < kSwCount; i++) {
         NSString *k = swKey(i);
-        // 数值锁接管：资源页的 lock_coins/lock_spins/lock_jungsu 才是真正的开关
+        // Value locks take over: lock_coins/lock_spins/lock_jungsu on the resources page are the real switches
         if ([k isEqualToString:@"coins_lock"] || [k isEqualToString:@"spins_lock"] ||
             [k isEqualToString:@"jungsu_lock"]) continue;
-        // force_win / hero_always 与 jackpot 链重复，暂不输出（界面另行处理）
+        // force_win / hero_always duplicate the jackpot path, not written for now (handled separately in the UI)
         if ([k isEqualToString:@"force_win"] || [k isEqualToString:@"hero_always"]) continue;
         long long v = g_swOn[i] ? 1 : 0;
         if ([k isEqualToString:@"unit_cap"] || [k isEqualToString:@"item_cap"]) v = g_swOn[i] ? 99 : 0;
@@ -644,7 +644,7 @@ static void write_cheats(void) {
     save_panel_state();
 }
 
-// ---- 轻量反馈：触感 + 底部提示条（让"点了有没有生效"看得见）----
+// ---- Light feedback: haptics + a toast at the bottom (makes it visible whether a tap took effect) ----
 static UILabel *g_toast = nil;
 
 static void tap_haptic(void) {
@@ -683,11 +683,11 @@ static void show_toast(NSString *msg) {
 
 static void send_command(NSString *cmd, NSString *arg, NSString *arg2) {
     g_cmd = cmd;
-    g_arg = arg;    // Lua 字面量：数字 "22"，字符串 "\"atk\""
+    g_arg = arg;    // Lua literal: number "22", string "\"atk\""
     g_arg2 = arg2;
     write_cheats();
     tap_haptic();
-    show_toast(@"✓ 已执行");
+    show_toast(@"✓ Done");
 }
 
 static void refresh_switch_ui(void) {
@@ -701,7 +701,7 @@ static void refresh_switch_ui(void) {
         [g_jackpotSwitch setOn:(g_jackpot.length > 0) animated:YES];
 }
 
-// 后端写回 ap_* 后对比本地：不一致且用户 1s 内没动面板，就以文件为准（外部改动/重置/探针）
+// After the backend writes ap_* back, compare with local state: if they differ and the user has not touched the panel for 1s, the file wins (external change/reset/probe)
 static void reconcile_applied(void) {
     static BOOL inReconcile = NO;
     if (inReconcile || !g_applied.count) return;
@@ -729,7 +729,7 @@ static void reconcile_applied(void) {
             if ((n > 0) != g_lockOriginite || (n > 0 && n != g_lockOriginiteTarget)) { g_lockOriginite = (n > 0); g_lockOriginiteTarget = n; changed = YES; }
             continue;
         }
-        if ([name isEqualToString:@"jackpot"]) continue;   // 符号字符串，不做反向采纳
+        if ([name isEqualToString:@"jackpot"]) continue;   // symbol string, never adopted from the backend
         int idx = -1;
         for (int i = 0; i < kSwCount; i++) {
             if ([swKey(i) isEqualToString:name]) { idx = i; break; }
@@ -757,7 +757,7 @@ static void read_status(void) {
         NSString *key = [kv[0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         NSString *val = [kv[1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         val = [val stringByReplacingOccurrencesOfString:@"," withString:@""];
-        if ([key hasPrefix:@"ap_"]) {          // 后端回写的生效状态
+        if ([key hasPrefix:@"ap_"]) {          // effective state written back by the backend
             if (!g_applied) g_applied = [NSMutableDictionary dictionary];
             g_applied[key] = val;
             continue;
@@ -814,8 +814,8 @@ static void read_status(void) {
             }
         }
     }
-    if (g_coinLabel) g_coinLabel.text = [NSString stringWithFormat:@"金币：%lld", g_lastCoins];
-    // 当前波次由补丁写 wave_now.txt（后端 status 里没有这一项）
+    if (g_coinLabel) g_coinLabel.text = [NSString stringWithFormat:@"Gold: %lld", g_lastCoins];
+    // The patch writes the current wave to wave_now.txt (it is not part of the backend status)
     {
         NSString *wf = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"wave_now.txt"]
                                                   encoding:NSUTF8StringEncoding error:nil];
@@ -830,43 +830,43 @@ static void read_status(void) {
         }
     }
     if (g_waveLabel) g_waveLabel.text = g_lastWave >= 0
-        ? [NSString stringWithFormat:@"当前波次：%lld", g_lastWave]
-        : @"当前波次：--";
-    if (g_spinsLabel) g_spinsLabel.text = [NSString stringWithFormat:@"旋转次数：%lld", g_lastSpins];
-    if (g_jungsuLabel) g_jungsuLabel.text = [NSString stringWithFormat:@"水晶：%lld", g_lastJungsu];
-    if (g_originiteLabel) g_originiteLabel.text = [NSString stringWithFormat:@"升级宝石：%lld", g_lastOriginite];
+        ? [NSString stringWithFormat:@"Current wave: %lld", g_lastWave]
+        : @"Current wave: --";
+    if (g_spinsLabel) g_spinsLabel.text = [NSString stringWithFormat:@"Spins: %lld", g_lastSpins];
+    if (g_jungsuLabel) g_jungsuLabel.text = [NSString stringWithFormat:@"Essence: %lld", g_lastJungsu];
+    if (g_originiteLabel) g_originiteLabel.text = [NSString stringWithFormat:@"Upgrade gems: %lld", g_lastOriginite];
     if (g_coreLabel) {
         g_coreLabel.text = (g_lastCoreTotal > 0)
-            ? [NSString stringWithFormat:@"已拥有核心：%lld / %lld", g_lastCoreN, g_lastCoreTotal]
-            : @"已拥有核心：--";
+            ? [NSString stringWithFormat:@"Cores owned: %lld / %lld", g_lastCoreN, g_lastCoreTotal]
+            : @"Cores owned: --";
     }
     if (g_unitLabel) {
         if (g_unitSym && ![g_unitSym isEqualToString:@"none"]) {
-            g_unitLabel.text = [NSString stringWithFormat:@"选中单位：%@（%@） 星%lld 吸收%lld",
+            g_unitLabel.text = [NSString stringWithFormat:@"Selected unit: %@ (%@) ★%lld Absorb %lld",
                                 g_unitSym, g_unitGrade ?: @"?", g_unitRank, g_unitAbsorb];
         } else {
-            g_unitLabel.text = @"选中单位：无（先在游戏里点一个单位）";
+            g_unitLabel.text = @"Selected unit: none (tap a unit in the game first)";
         }
     }
     if (g_slotsLabel) {
-        g_slotsLabel.text = [NSString stringWithFormat:@"刻印槽数：%lld", g_imprintSlots];
+        g_slotsLabel.text = [NSString stringWithFormat:@"Imprint slots: %lld", g_imprintSlots];
     }
     if (g_skillLabel) {
         if ([g_skillKind isEqualToString:@"active"]) {
             double cur = g_skillBase * g_skillMul;
-            g_skillLabel.text = [NSString stringWithFormat:@"主动技能：%@（基础 %g 秒，现 %g 秒%@）",
+            g_skillLabel.text = [NSString stringWithFormat:@"Active skill: %@ (base %g s, now %g s%@)",
                                  g_skillName ?: @"?", g_skillBase, cur,
-                                 g_skillCustom ? @"，已自定义" : @""];
+                                 g_skillCustom ? @", customized" : @""];
         } else if ([g_skillKind isEqualToString:@"passive"]) {
-            g_skillLabel.text = [NSString stringWithFormat:@"被动技能：%@", g_skillName ?: @"?"];
+            g_skillLabel.text = [NSString stringWithFormat:@"Passive skill: %@", g_skillName ?: @"?"];
         } else {
-            g_skillLabel.text = @"技能：--";
+            g_skillLabel.text = @"Skill: --";
         }
     }
     if (g_cdRow) g_cdRow.hidden = ![g_skillKind isEqualToString:@"active"];
     if (g_paramRows) {
         NSArray *keys = @[@"charges", @"chance", @"internalCooldown"];
-        NSArray *labels = @[@"普攻次数", @"触发概率", @"内置冷却"];
+        NSArray *labels = @[@"Attacks", @"Chance", @"Internal CD"];
         for (NSInteger i = 0; i < 3; i++) {
             UIView *row = g_paramRows[i];
             UILabel *lab = g_paramLabels[i];
@@ -874,8 +874,8 @@ static void read_status(void) {
             BOOL show = [g_skillKind isEqualToString:@"passive"] && p != nil;
             row.hidden = !show;
             if (show) {
-                lab.text = [NSString stringWithFormat:@"%@ %@: 原 %g → 现 %g",
-                            labels[i], keys[i],
+                lab.text = [NSString stringWithFormat:@"%@: %g → %g",
+                            labels[i],
                             [p[@"base"] doubleValue], [p[@"cur"] doubleValue]];
             }
         }
@@ -914,7 +914,7 @@ static void read_catalog(void) {
         if (!cur) continue;
         NSArray *parts = [t componentsSeparatedByString:@"\t"];
         if (parts.count >= 2) {
-            if (cur == g_cores) {   // 核心：id \t 名字 \t 稀有度 \t 是否已拥有
+            if (cur == g_cores) {   // cores: id \t name \t rarity \t owned?
                 NSMutableDictionary *d = [NSMutableDictionary dictionary];
                 d[@"id"] = parts[0];
                 d[@"name"] = parts[1];
@@ -934,7 +934,7 @@ static void read_catalog(void) {
     if (g_shopPicker) [g_shopPicker reloadAllComponents];
     if (g_corePicker) {
         [g_corePicker reloadAllComponents];
-        // 当前选中的已拥有 → 自动跳到第一个未拥有的，避免反复点同一个
+        // If the current selection is already owned → jump to the first one not owned, to avoid tapping the same one again
         NSInteger cnt = (NSInteger)g_cores.count;
         NSInteger cur = [g_corePicker selectedRowInComponent:0];
         if (cnt > 0 && (cur < 0 || cur >= cnt || [g_cores[cur][@"owned"] intValue])) {
@@ -948,7 +948,7 @@ static void read_catalog(void) {
     }
 }
 
-// ---- 触控穿透视图 ----
+// ---- Touch-through view ----
 @interface PassthroughView : UIView
 @end
 @implementation PassthroughView
@@ -958,7 +958,7 @@ static void read_catalog(void) {
 }
 @end
 
-// ---- 主控制器 ----
+// ---- Main controller ----
 @interface CheatsOverlay : NSObject <UIPickerViewDataSource, UIPickerViewDelegate>
 + (instancetype)shared;
 + (void)setup;
@@ -1009,7 +1009,7 @@ static void read_catalog(void) {
 + (void)addSelected:(UIButton *)b;
 + (void)replaceFirst:(UIButton *)b;
 + (void)deleteFirst:(UIButton *)b;
-// 抽奖 / 开关 / 存档
+// Draw / switches / save
 + (void)symLockTapped:(UIButton *)b;
 + (void)gradeLockTapped:(UIButton *)b;
 + (void)luckChanged:(UISegmentedControl *)sc;
@@ -1027,22 +1027,22 @@ static void read_catalog(void) {
 + (void)linkTapped:(id)s;
 @end
 
-// ---- 配色：对齐游戏本体（深紫黑底 + 金色强调）----
-static UIColor *accent(void) { return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0]; }        // 金
-// 核心稀有度字母 → 中文（C/U/R/L）
-static NSString *zh_rarity(NSString *r) {
-    if ([r isEqualToString:@"C"]) return @"普通";
-    if ([r isEqualToString:@"U"]) return @"精良";
-    if ([r isEqualToString:@"R"]) return @"稀有";
-    if ([r isEqualToString:@"L"]) return @"传说";
+// ---- Colors: aligned with the game itself (dark purple-black background + gold accent) ----
+static UIColor *accent(void) { return [UIColor colorWithRed:1.00 green:0.78 blue:0.25 alpha:1.0]; }        // gold
+// Core rarity letter → name (C/U/R/L)
+static NSString *rarity_name(NSString *r) {
+    if ([r isEqualToString:@"C"]) return @"Common";
+    if ([r isEqualToString:@"U"]) return @"Uncommon";
+    if ([r isEqualToString:@"R"]) return @"Rare";
+    if ([r isEqualToString:@"L"]) return @"Legendary";
     return (r.length ? r : @"?");
 }
-static UIColor *panelBg(void) { return [UIColor colorWithRed:0.09 green:0.07 blue:0.14 alpha:0.98]; }       // 深紫黑
-static UIColor *panelBg2(void) { return [UIColor colorWithRed:0.04 green:0.03 blue:0.07 alpha:0.98]; }      // 更深的收口
-static UIColor *cardBg(void) { return [UIColor colorWithWhite:1.0 alpha:0.06]; }                            // 卡片底
-static UIColor *txtPrimary(void) { return [UIColor colorWithWhite:1.0 alpha:0.96]; }                         // 主文字
-static UIColor *txtDim(void) { return [UIColor colorWithWhite:1.0 alpha:0.55]; }                             // 次要文字
-static UIColor *inkOnGold(void) { return [UIColor colorWithRed:0.10 green:0.07 blue:0.02 alpha:1.0]; }       // 金底上的字
+static UIColor *panelBg(void) { return [UIColor colorWithRed:0.09 green:0.07 blue:0.14 alpha:0.98]; }       // dark purple-black
+static UIColor *panelBg2(void) { return [UIColor colorWithRed:0.04 green:0.03 blue:0.07 alpha:0.98]; }      // darker end of the gradient
+static UIColor *cardBg(void) { return [UIColor colorWithWhite:1.0 alpha:0.06]; }                            // card background
+static UIColor *txtPrimary(void) { return [UIColor colorWithWhite:1.0 alpha:0.96]; }                         // primary text
+static UIColor *txtDim(void) { return [UIColor colorWithWhite:1.0 alpha:0.55]; }                             // secondary text
+static UIColor *inkOnGold(void) { return [UIColor colorWithRed:0.10 green:0.07 blue:0.02 alpha:1.0]; }       // text on gold
 static UIColor *dangerRed(void) { return [UIColor colorWithRed:0.90 green:0.30 blue:0.32 alpha:1.0]; }
 
 static void styleSecondary(UIButton *b) {
@@ -1074,7 +1074,7 @@ static void styleDanger(UIButton *b) {
     b.layer.cornerRadius = 10;
 }
 
-// 分段控件：默认样式是"浅灰底+黑字"，放在黑面板上等于看不见
+// Segmented control: the default style is "light gray background + black text", invisible on a black panel
 static void styleSegment(UISegmentedControl *sc) {
     if (@available(iOS 13.0, *)) sc.selectedSegmentTintColor = accent();
     sc.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.07];
@@ -1096,7 +1096,7 @@ static UIButton *makeButton(NSString *title, SEL action) {
     return b;
 }
 
-// 顶部小标题（金色小号，配一条细金线）
+// Small section title (small gold text with a thin gold line)
 static __attribute__((unused)) CGFloat addSectionTitle(UIView *v, CGFloat x, CGFloat y, CGFloat w, NSString *text) {
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(x, y, w, 18)];
     l.text = text;
@@ -1109,7 +1109,7 @@ static __attribute__((unused)) CGFloat addSectionTitle(UIView *v, CGFloat x, CGF
     return y + 28;
 }
 
-// 数字输入框（自定义数值用）
+// Number field (for custom values)
 static UITextField *makeNumField(CGFloat x, CGFloat y, CGFloat w, NSString *placeholder) {
     UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(x, y, w, 36)];
     f.backgroundColor = cardBg();
@@ -1125,39 +1125,39 @@ static UITextField *makeNumField(CGFloat x, CGFloat y, CGFloat w, NSString *plac
     f.attributedPlaceholder = [[NSAttributedString alloc]
         initWithString:placeholder
             attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.42]}];
-    // 左边留白，字不贴边
+    // Left padding so the text does not touch the edge
     UIView *pad = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 36)];
     f.leftView = pad;
     f.leftViewMode = UITextFieldViewModeAlways;
-    // 数字键盘没有回车键，必须自带一个「完成」，否则键盘收不回去
+    // The number pad has no return key, so a "Done" button is required or the keyboard cannot be dismissed
     UIToolbar *tb = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
     tb.barStyle = UIBarStyleBlack;
     UIBarButtonItem *flex = [[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
     UIBarButtonItem *done = [[UIBarButtonItem alloc]
-        initWithTitle:@"完成" style:UIBarButtonItemStyleDone target:f action:@selector(resignFirstResponder)];
+        initWithTitle:@"Done" style:UIBarButtonItemStyleDone target:f action:@selector(resignFirstResponder)];
     tb.items = @[ flex, done ];
     [tb sizeToFit];
     f.inputAccessoryView = tb;
     return f;
 }
 
-// 资源页：金币 / 旋转次数 / 水晶，各自显示、加、设、锁定。
+// Resources page: gold / spins / essence, each with show, add, set and lock.
 static UIView *build_page_res(CGFloat w) {
     UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 520)];
     v.backgroundColor = [UIColor clearColor];
     CGFloat x = 14, y = 8, cw = w - 28;
     CGFloat bw = (cw - 3 * 8) / 4;
 
-    // ---- 金币 ----
+    // ---- Gold ----
     g_coinLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 34)];
     g_coinLabel.font = [UIFont boldSystemFontOfSize:24];
     g_coinLabel.textColor = accent();
-    g_coinLabel.text = @"金币：--";
+    g_coinLabel.text = @"Gold: --";
     [v addSubview:g_coinLabel];
     y += 44;
 
-    NSArray *adds = @[@"+100", @"+1000", @"+1万", @"+10万"];
+    NSArray *adds = @[@"+100", @"+1000", @"+10k", @"+100k"];
     NSArray *addVals = @[@100, @1000, @10000, @100000];
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *b = makeButton(adds[i], @selector(coinAdd:));
@@ -1167,7 +1167,7 @@ static UIView *build_page_res(CGFloat w) {
     }
     y += 50;
 
-    NSArray *sets = @[@"设1万", @"设10万", @"设100万"];
+    NSArray *sets = @[@"Set 10k", @"Set 100k", @"Set 1M"];
     NSArray *setVals = @[@10000, @100000, @1000000];
     for (NSInteger i = 0; i < 3; i++) {
         UIButton *b = makeButton(sets[i], @selector(coinSet:));
@@ -1178,7 +1178,7 @@ static UIView *build_page_res(CGFloat w) {
     y += 50;
 
     UILabel *lockLab = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 210, 30)];
-    lockLab.text = @"锁定金币（锁到当前值）";
+    lockLab.text = @"Lock gold (at current)";
     lockLab.font = [UIFont systemFontOfSize:15];
     lockLab.textColor = [UIColor whiteColor];
     [v addSubview:lockLab];
@@ -1194,15 +1194,15 @@ static UIView *build_page_res(CGFloat w) {
     [v addSubview:sep];
     y += 12;
 
-    // ---- 旋转次数 ----
+    // ---- Spins ----
     g_spinsLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 34)];
     g_spinsLabel.font = [UIFont boldSystemFontOfSize:24];
     g_spinsLabel.textColor = [UIColor colorWithRed:0.6 green:0.9 blue:0.4 alpha:1];
-    g_spinsLabel.text = @"旋转次数：--";
+    g_spinsLabel.text = @"Spins: --";
     [v addSubview:g_spinsLabel];
     y += 44;
 
-    NSArray *sadds = @[@"+1", @"+5", @"+10", @"设999"];
+    NSArray *sadds = @[@"+1", @"+5", @"+10", @"Set 999"];
     NSArray *saddVals = @[@1, @5, @10, @999];
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *b = (i < 3) ? makeButton(sadds[i], @selector(spinsAdd:)) : makeButton(sadds[i], @selector(spinsSet:));
@@ -1213,7 +1213,7 @@ static UIView *build_page_res(CGFloat w) {
     y += 50;
 
     UILabel *spinsLockLab = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 210, 30)];
-    spinsLockLab.text = @"锁定旋转（锁到当前值）";
+    spinsLockLab.text = @"Lock spins (at current)";
     spinsLockLab.font = [UIFont systemFontOfSize:15];
     spinsLockLab.textColor = [UIColor whiteColor];
     [v addSubview:spinsLockLab];
@@ -1229,15 +1229,15 @@ static UIView *build_page_res(CGFloat w) {
     [v addSubview:sep2];
     y += 12;
 
-    // ---- 水晶 ----
+    // ---- Essence ----
     g_jungsuLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 34)];
     g_jungsuLabel.font = [UIFont boldSystemFontOfSize:24];
     g_jungsuLabel.textColor = [UIColor colorWithRed:0.4 green:0.8 blue:1 alpha:1];
-    g_jungsuLabel.text = @"水晶：--";
+    g_jungsuLabel.text = @"Essence: --";
     [v addSubview:g_jungsuLabel];
     y += 44;
 
-    NSArray *jadds = @[@"+100", @"+1000", @"设9999", @"设99999"];
+    NSArray *jadds = @[@"+100", @"+1000", @"Set 9999", @"Set 99999"];
     NSArray *jaddVals = @[@100, @1000, @9999, @99999];
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *b = (i < 2) ? makeButton(jadds[i], @selector(jungsuAdd:)) : makeButton(jadds[i], @selector(jungsuSet:));
@@ -1248,7 +1248,7 @@ static UIView *build_page_res(CGFloat w) {
     y += 50;
 
     UILabel *jungsuLockLab = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 210, 30)];
-    jungsuLockLab.text = @"锁定水晶（锁到当前值）";
+    jungsuLockLab.text = @"Lock essence (at current)";
     jungsuLockLab.font = [UIFont systemFontOfSize:15];
     jungsuLockLab.textColor = [UIColor whiteColor];
     [v addSubview:jungsuLockLab];
@@ -1259,7 +1259,7 @@ static UIView *build_page_res(CGFloat w) {
     [v addSubview:g_jungsuLockSwitch];
     y += 46;
 
-    // ---- 升级宝石（originite）----
+    // ---- Upgrade gems (originite) ----
     UIView *sepO = [[UIView alloc] initWithFrame:CGRectMake(x, y, cw, 1)];
     sepO.backgroundColor = [accent() colorWithAlphaComponent:0.22];
     [v addSubview:sepO];
@@ -1268,11 +1268,11 @@ static UIView *build_page_res(CGFloat w) {
     g_originiteLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 34)];
     g_originiteLabel.font = [UIFont boldSystemFontOfSize:24];
     g_originiteLabel.textColor = [UIColor colorWithRed:0.85 green:0.45 blue:1 alpha:1];
-    g_originiteLabel.text = @"升级宝石：--";
+    g_originiteLabel.text = @"Upgrade gems: --";
     [v addSubview:g_originiteLabel];
     y += 44;
 
-    NSArray *oadds = @[@"+100", @"+1000", @"设9999", @"设99999"];
+    NSArray *oadds = @[@"+100", @"+1000", @"Set 9999", @"Set 99999"];
     NSArray *oaddVals = @[@100, @1000, @9999, @99999];
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *b = (i < 2) ? makeButton(oadds[i], @selector(originiteAdd:)) : makeButton(oadds[i], @selector(originiteSet:));
@@ -1283,7 +1283,7 @@ static UIView *build_page_res(CGFloat w) {
     y += 50;
 
     UILabel *originiteLockLab = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 210, 30)];
-    originiteLockLab.text = @"锁定宝石（锁到当前值）";
+    originiteLockLab.text = @"Lock gems (at current)";
     originiteLockLab.font = [UIFont systemFontOfSize:15];
     originiteLockLab.textColor = [UIColor whiteColor];
     [v addSubview:originiteLockLab];
@@ -1294,26 +1294,26 @@ static UIView *build_page_res(CGFloat w) {
     [v addSubview:g_originiteLockSwitch];
     y += 46;
 
-    // ---- 自定义数值：输入多少就设多少 ----
+    // ---- Custom values: sets exactly what was entered ----
     UIView *sepC = [[UIView alloc] initWithFrame:CGRectMake(x, y, cw, 1)];
     sepC.backgroundColor = [accent() colorWithAlphaComponent:0.22];
     [v addSubview:sepC];
     y += 10;
     UILabel *custLab = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 20)];
-    custLab.text = @"自定义数值（输入后点「设定」）";
+    custLab.text = @"Custom values (enter a number, then tap Set)";
     custLab.font = [UIFont boldSystemFontOfSize:14];
     custLab.textColor = [UIColor whiteColor];
     [v addSubview:custLab];
     y += 26;
 
-    NSArray *ph = @[ @"金币", @"旋转次数", @"水晶", @"升级宝石", @"波次（下一波）" ];
+    NSArray *ph = @[ @"Gold", @"Spins", @"Essence", @"Upgrade gems", @"Wave (next wave)" ];
     NSArray *sel = @[ @"coinSetText:", @"spinsSetText:", @"jungsuSetText:", @"originiteSetText:", @"waveSetText:" ];
     NSMutableArray *fields = [NSMutableArray arrayWithCapacity:5];
     for (NSInteger i = 0; i < 5; i++) {
         UITextField *f = makeNumField(x, y, cw - bw - 8, ph[i]);
         [v addSubview:f];
         [fields addObject:f];
-        UIButton *b = makeButton(@"设定", NSSelectorFromString(sel[i]));
+        UIButton *b = makeButton(@"Set", NSSelectorFromString(sel[i]));
         b.frame = CGRectMake(x + cw - bw, y, bw, 34);
         [v addSubview:b];
         y += 42;
@@ -1325,14 +1325,14 @@ static UIView *build_page_res(CGFloat w) {
     g_waveField = fields[4];
 
     UILabel *waveNow = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 30)];
-    waveNow.text = @"当前波次：--";
+    waveNow.text = @"Current wave: --";
     waveNow.font = [UIFont boldSystemFontOfSize:16];
     waveNow.textColor = accent();
     [v addSubview:waveNow];
     g_waveLabel = waveNow;
     y += 36;
 
-    NSArray *wq = @[ @"+1", @"+5", @"+10", @"设 500" ];
+    NSArray *wq = @[ @"+1", @"+5", @"+10", @"Set 500" ];
     for (NSInteger i = 0; i < 4; i++) {
         BOOL absolute = (i == 3);
         UIButton *b = makeButton(wq[i], absolute ? @selector(waveQuick:) : @selector(waveAdd:));
@@ -1342,20 +1342,20 @@ static UIView *build_page_res(CGFloat w) {
     }
     y += 50;
 
-    // ---- 关卡 / 无尽：一键全开（写存档，重进选关界面生效）----
+    // ---- Stages / Endless: unlock everything (written to the save, takes effect when the stage selection is reopened) ----
     UIView *sepS = [[UIView alloc] initWithFrame:CGRectMake(x, y + 6, cw, 1)];
     sepS.backgroundColor = [accent() colorWithAlphaComponent:0.22];
     [v addSubview:sepS];
     y += 18;
 
-    UIButton *stageBtn = makeButton(@"一键解锁全部关卡（含无尽）", @selector(unlockAllStages:));
+    UIButton *stageBtn = makeButton(@"Unlock all stages (incl. Endless)", @selector(unlockAllStages:));
     stageBtn.frame = CGRectMake(x, y, cw, 46);
     stageBtn.backgroundColor = accent();
     [v addSubview:stageBtn];
     y += 54;
 
     UILabel *stageHint = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 34)];
-    stageHint.text = @"写满 6 关 × 3 难度通关记录；退出重进游戏后选关界面全开";
+    stageHint.text = @"Marks all 6 stages × 3 difficulties as cleared; restart the game to see them unlocked";
     stageHint.font = [UIFont systemFontOfSize:12];
     stageHint.numberOfLines = 2;
     stageHint.textColor = [UIColor colorWithWhite:0.72 alpha:1];
@@ -1368,14 +1368,14 @@ static UIView *build_page_res(CGFloat w) {
 
 static NSArray *symDefs(void) {
     return @[
-        @{@"key": @"W", @"label": @"战士"},
-        @{@"key": @"A", @"label": @"弓手"},
-        @{@"key": @"S", @"label": @"枪兵"},
-        @{@"key": @"M", @"label": @"法师"},
-        @{@"key": @"H", @"label": @"骑兵"},
-        @{@"key": @"D", @"label": @"决斗者"},
-        @{@"key": @"J", @"label": @"小丑"},
-        @{@"key": @"random", @"label": @"随机"},
+        @{@"key": @"W", @"label": @"Warrior"},
+        @{@"key": @"A", @"label": @"Archer"},
+        @{@"key": @"S", @"label": @"Spearman"},
+        @{@"key": @"M", @"label": @"Mage"},
+        @{@"key": @"H", @"label": @"Cavalry"},
+        @{@"key": @"D", @"label": @"Duelist"},
+        @{@"key": @"J", @"label": @"Jester"},
+        @{@"key": @"random", @"label": @"Random"},
     ];
 }
 
@@ -1385,7 +1385,7 @@ static UIView *build_page_slot(CGFloat w) {
     CGFloat x = 14, y = 8, cw = w - 28;
 
     UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 220, 30)];
-    lab.text = @"老虎机大奖（9 格同一兵种）";
+    lab.text = @"Jackpot (9 identical units)";
     lab.font = [UIFont systemFontOfSize:15];
     lab.textColor = [UIColor whiteColor];
     [v addSubview:lab];
@@ -1410,21 +1410,21 @@ static UIView *build_page_slot(CGFloat w) {
     y += 2 * 50 + 12;
 
     UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 60)];
-    hint.text = @"开启后每次拉杆 9 格全是指定兵种；\n「随机」每次随机一个兵种。";
+    hint.text = @"When on, every spin fills all 9 cells with the chosen unit type;\n\"Random\" picks a random type each time.";
     hint.numberOfLines = 0;
     hint.font = [UIFont systemFontOfSize:13];
     hint.textColor = [UIColor colorWithWhite:0.7 alpha:1];
     [v addSubview:hint];
     y += 66;
 
-    // ---- 核心添加（和单位页的「物品/刻印」一样：滚轮选 → 添加）----
+    // ---- Adding cores (same as "Items/Imprints" on the units page: pick on the wheel → add) ----
     UIView *coreDiv = [[UIView alloc] initWithFrame:CGRectMake(x, y, cw, 1)];
     coreDiv.backgroundColor = [UIColor colorWithWhite:0.32 alpha:1];
     [v addSubview:coreDiv];
     y += 10;
 
     g_coreLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 26)];
-    g_coreLabel.text = @"已拥有核心：--";
+    g_coreLabel.text = @"Cores owned: --";
     g_coreLabel.font = [UIFont boldSystemFontOfSize:15];
     g_coreLabel.textColor = accent();
     [v addSubview:g_coreLabel];
@@ -1437,16 +1437,16 @@ static UIView *build_page_slot(CGFloat w) {
     y += 116;
 
     CGFloat chalf = (cw - 8) / 2;
-    UIButton *coreAddBtn = makeButton(@"添加选中核心", @selector(addCoreTapped:));
+    UIButton *coreAddBtn = makeButton(@"Add selected core", @selector(addCoreTapped:));
     coreAddBtn.frame = CGRectMake(x, y, chalf, 44);
     [v addSubview:coreAddBtn];
-    UIButton *coreAllBtn = makeButton(@"一键全部添加", @selector(addAllCoresTapped:));
+    UIButton *coreAllBtn = makeButton(@"Add all cores", @selector(addAllCoresTapped:));
     coreAllBtn.frame = CGRectMake(x + chalf + 8, y, chalf, 44);
     coreAllBtn.backgroundColor = accent();
     [v addSubview:coreAllBtn];
     y += 52;
 
-    UIButton *coreClearBtn = makeButton(@"一键清除所有核心", @selector(clearCoresTapped:));
+    UIButton *coreClearBtn = makeButton(@"Remove all cores", @selector(clearCoresTapped:));
     coreClearBtn.frame = CGRectMake(x, y, cw, 44);
     coreClearBtn.backgroundColor = [UIColor colorWithRed:0.62 green:0.20 blue:0.20 alpha:1.0];
     [v addSubview:coreClearBtn];
@@ -1456,13 +1456,13 @@ static UIView *build_page_slot(CGFloat w) {
     return v;
 }
 
-// 单位页：星级 / 吸收 / 属性 / 技能（主动冷却、被动触发条件）/ 刻印槽数 /
-// 词条·刻印·物品·觉醒滚轮。
+// Units page: star rank / absorb / stats / skill (active cooldown, passive trigger conditions) / imprint slots /
+// options, imprints, items and awakenings picker.
 static NSArray *skillParamDefs(void) {
     return @[
-        @{@"key": @"charges",         @"label": @"普攻次数", @"step": @1},
-        @{@"key": @"chance",          @"label": @"触发概率", @"step": @0.05},
-        @{@"key": @"internalCooldown", @"label": @"内置冷却", @"step": @0.5},
+        @{@"key": @"charges",         @"label": @"Attacks", @"step": @1},
+        @{@"key": @"chance",          @"label": @"Chance", @"step": @0.05},
+        @{@"key": @"internalCooldown", @"label": @"Internal CD", @"step": @0.5},
     ];
 }
 
@@ -1475,15 +1475,15 @@ static UIView *build_page_unit(CGFloat w) {
     g_unitLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 24)];
     g_unitLabel.font = [UIFont boldSystemFontOfSize:15];
     g_unitLabel.textColor = accent();
-    g_unitLabel.text = @"选中单位：无（先在游戏里点一个单位）";
+    g_unitLabel.text = @"Selected unit: none (tap a unit in the game first)";
     [v addSubview:g_unitLabel];
     y += 30;
 
     UILabel *l1 = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 120, 30)];
-    l1.text = @"吸收 LV";
+    l1.text = @"Absorb LV";
     l1.font = [UIFont systemFontOfSize:14]; l1.textColor = [UIColor whiteColor];
     [v addSubview:l1];
-    NSArray *absT = @[@"+1", @"+10", @"设100"];
+    NSArray *absT = @[@"+1", @"+10", @"Set 100"];
     NSArray *absV = @[@1, @10, @100];
     for (NSInteger i = 0; i < 3; i++) {
         UIButton *b = makeButton(absT[i], @selector(absorbAction:));
@@ -1493,18 +1493,18 @@ static UIView *build_page_unit(CGFloat w) {
     }
     y += 42;
 
-    g_absorbField = makeNumField(x, y, cw - bw - 8, @"自定义吸收 LV（1-100）");
+    g_absorbField = makeNumField(x, y, cw - bw - 8, @"Custom absorb LV (1-100)");
     [v addSubview:g_absorbField];
-    UIButton *abSet = makeButton(@"设定", @selector(absorbSetText:));
+    UIButton *abSet = makeButton(@"Set", @selector(absorbSetText:));
     abSet.frame = CGRectMake(x + cw - bw, y, bw, 34);
     [v addSubview:abSet];
     y += 44;
 
     UILabel *l2 = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 120, 30)];
-    l2.text = @"星级";
+    l2.text = @"Stars";
     l2.font = [UIFont systemFontOfSize:14]; l2.textColor = [UIColor whiteColor];
     [v addSubview:l2];
-    NSArray *rkT = @[@"升2星", @"升3星"];
+    NSArray *rkT = @[@"To 2★", @"To 3★"];
     NSArray *rkV = @[@2, @3];
     for (NSInteger i = 0; i < 2; i++) {
         UIButton *b = makeButton(rkT[i], @selector(rankAction:));
@@ -1515,10 +1515,10 @@ static UIView *build_page_unit(CGFloat w) {
     y += 42;
 
     UILabel *l3 = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 120, 30)];
-    l3.text = @"属性";
+    l3.text = @"Stats";
     l3.font = [UIFont systemFontOfSize:14]; l3.textColor = [UIColor whiteColor];
     [v addSubview:l3];
-    NSArray *stT = @[@"生命×2", @"攻击×2", @"攻速×2", @"射程×2"];
+    NSArray *stT = @[@"HP ×2", @"Attack ×2", @"Speed ×2", @"Range ×2"];
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *b = makeButton(stT[i], @selector(statAction:));
         b.tag = i;
@@ -1532,23 +1532,23 @@ static UIView *build_page_unit(CGFloat w) {
     [v addSubview:sep];
     y += 10;
 
-    // ---- 技能（主动冷却 / 被动触发条件）----
+    // ---- Skill (active cooldown / passive trigger conditions) ----
     g_skillLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 20)];
     g_skillLabel.font = [UIFont boldSystemFontOfSize:14];
     g_skillLabel.textColor = [UIColor whiteColor];
-    g_skillLabel.text = @"技能：--";
+    g_skillLabel.text = @"Skill: --";
     [v addSubview:g_skillLabel];
     y += 24;
 
-    // 主动技能冷却行（只有主动技能的单位才显示）
+    // Active skill cooldown row (only shown for units with an active skill)
     g_cdRow = [[UIView alloc] initWithFrame:CGRectMake(0, y, w, 34)];
     g_cdRow.backgroundColor = [UIColor clearColor];
     {
         UILabel *cdLab = [[UILabel alloc] initWithFrame:CGRectMake(x, 2, 52, 30)];
-        cdLab.text = @"冷却";
+        cdLab.text = @"CD";
         cdLab.font = [UIFont systemFontOfSize:14]; cdLab.textColor = [UIColor whiteColor];
         [g_cdRow addSubview:cdLab];
-        NSArray *cdT = @[@"0.1秒", @"0.5秒", @"1秒", @"2秒", @"恢复"];
+        NSArray *cdT = @[@"0.1 s", @"0.5 s", @"1 s", @"2 s", @"Reset"];
         NSArray *cdV = @[@1, @5, @10, @20, @-10];
         CGFloat cbw = (cw - 52 - 8 - 4 * 8) / 5;
         for (NSInteger i = 0; i < 5; i++) {
@@ -1562,7 +1562,7 @@ static UIView *build_page_unit(CGFloat w) {
     [v addSubview:g_cdRow];
     y += 38;
 
-    // 被动技能参数行（只有被动技能且参数存在时才显示）
+    // Passive skill parameter rows (only shown for a passive skill that has the parameter)
     g_paramRows = [NSMutableArray array];
     g_paramLabels = [NSMutableArray array];
     NSArray *pdefs = skillParamDefs();
@@ -1572,7 +1572,7 @@ static UIView *build_page_unit(CGFloat w) {
         UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(x, 6, 190, 22)];
         lab.font = [UIFont systemFontOfSize:14];
         lab.textColor = [UIColor whiteColor];
-        lab.text = [NSString stringWithFormat:@"%@：--", pdefs[i][@"label"]];
+        lab.text = [NSString stringWithFormat:@"%@: --", pdefs[i][@"label"]];
         [row addSubview:lab];
         UIButton *minus = makeButton(@"−", @selector(skillParamDelta:));
         minus.tag = i * 2;
@@ -1582,7 +1582,7 @@ static UIView *build_page_unit(CGFloat w) {
         plus.tag = i * 2 + 1;
         plus.frame = CGRectMake(w - 14 - 2 * 56 - 8, 0, 56, 34);
         [row addSubview:plus];
-        UIButton *reset = makeButton(@"恢复", @selector(skillParamReset:));
+        UIButton *reset = makeButton(@"Reset", @selector(skillParamReset:));
         reset.tag = i;
         reset.frame = CGRectMake(w - 14 - 56, 0, 56, 34);
         [row addSubview:reset];
@@ -1598,13 +1598,13 @@ static UIView *build_page_unit(CGFloat w) {
     [v addSubview:sep2];
     y += 10;
 
-    // ---- 刻印槽数 ----
+    // ---- Imprint slots ----
     g_slotsLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 150, 30)];
     g_slotsLabel.font = [UIFont systemFontOfSize:14];
     g_slotsLabel.textColor = [UIColor whiteColor];
-    g_slotsLabel.text = @"刻印槽数：--";
+    g_slotsLabel.text = @"Imprint slots: --";
     [v addSubview:g_slotsLabel];
-    NSArray *slotT = @[@"槽3", @"槽5"];
+    NSArray *slotT = @[@"3 slots", @"5 slots"];
     NSArray *slotV = @[@3, @5];
     for (NSInteger i = 0; i < 2; i++) {
         UIButton *b = makeButton(slotT[i], @selector(slotsSet:));
@@ -1620,13 +1620,13 @@ static UIView *build_page_unit(CGFloat w) {
     y += 10;
 
     UILabel *l4 = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 20)];
-    l4.text = @"词条 / 刻印 / 物品 / 觉醒（滚轮选择，点「添加」加到选中单位）";
+    l4.text = @"Options / Imprints / Items / Awakenings (pick one, then tap Add for the selected unit)";
     l4.font = [UIFont boldSystemFontOfSize:14];
     l4.textColor = [UIColor whiteColor];
     [v addSubview:l4];
     y += 24;
 
-    UISegmentedControl *kind = [[UISegmentedControl alloc] initWithItems:@[@"词条", @"刻印", @"物品", @"觉醒"]];
+    UISegmentedControl *kind = [[UISegmentedControl alloc] initWithItems:@[@"Options", @"Imprints", @"Items", @"Awakenings"]];
     kind.frame = CGRectMake(x, y, cw, 32);
     kind.selectedSegmentIndex = g_pickerKind;
     styleSegment(kind);
@@ -1640,16 +1640,16 @@ static UIView *build_page_unit(CGFloat w) {
     [v addSubview:g_picker];
     y += 126;
 
-    UIButton *add = makeButton(@"添加（加到满级）", @selector(addSelected:));
+    UIButton *add = makeButton(@"Add (at max level)", @selector(addSelected:));
     add.frame = CGRectMake(x, y, cw, 40);
     stylePrimary(add);
     [v addSubview:add];
     y += 48;
 
-    g_replaceBtn = makeButton(@"替换第1个", @selector(replaceFirst:));
+    g_replaceBtn = makeButton(@"Replace first", @selector(replaceFirst:));
     g_replaceBtn.frame = CGRectMake(x, y, cw / 2 - 4, 36);
     [v addSubview:g_replaceBtn];
-    g_deleteBtn = makeButton(@"删除第1个", @selector(deleteFirst:));
+    g_deleteBtn = makeButton(@"Delete first", @selector(deleteFirst:));
     g_deleteBtn.frame = CGRectMake(x + cw / 2 + 4, y, cw / 2 - 4, 36);
     [v addSubview:g_deleteBtn];
     y += 44;
@@ -1658,7 +1658,7 @@ static UIView *build_page_unit(CGFloat w) {
     return v;
 }
 
-// 商店页：物品（背包）批量操作 + 自定义等级
+// Shop page: batch operations on items (backpack) + custom level
 static UIView *build_page_shop(CGFloat w) {
     UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 400)];
     v.backgroundColor = [UIColor clearColor];
@@ -1668,29 +1668,29 @@ static UIView *build_page_shop(CGFloat w) {
     g_shopInfoLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 24)];
     g_shopInfoLabel.font = [UIFont boldSystemFontOfSize:15];
     g_shopInfoLabel.textColor = accent();
-    g_shopInfoLabel.text = @"商店 / 背包物品";
+    g_shopInfoLabel.text = @"Shop / backpack items";
     [v addSubview:g_shopInfoLabel];
     y += 32;
 
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 20)];
-    l.text = @"等级（1-3，稀有物品只有 1 级）";
+    l.text = @"Level (1-3, rare items only have level 1)";
     l.font = [UIFont systemFontOfSize:13];
     l.textColor = [UIColor whiteColor];
     [v addSubview:l];
     y += 24;
 
-    g_shopLvField = makeNumField(x, y, cw - bw - 8, @"等级");
+    g_shopLvField = makeNumField(x, y, cw - bw - 8, @"Level");
     [v addSubview:g_shopLvField];
     y += 44;
 
     UILabel *pl = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 20)];
-    pl.text = @"选择物品（滚轮，只加这一个）";
+    pl.text = @"Choose an item (adds only this one)";
     pl.font = [UIFont systemFontOfSize:13];
     pl.textColor = [UIColor whiteColor];
     [v addSubview:pl];
     y += 24;
 
-    // 物品滚轮：数据来自 cheats_catalog.txt 的 [items] 段
+    // Item picker: data comes from the [items] section of cheats_catalog.txt
     if (!g_shopPicker) {
         g_shopPicker = [[UIPickerView alloc] initWithFrame:CGRectMake(x, y, cw, 132)];
         g_shopPicker.dataSource = [CheatsOverlay shared];
@@ -1701,26 +1701,26 @@ static UIView *build_page_shop(CGFloat w) {
     [v addSubview:g_shopPicker];
     y += 138;
 
-    UIButton *one = makeButton(@"加入选中物品（按上面等级）", @selector(shopAddOne:));
+    UIButton *one = makeButton(@"Add selected item (at the level above)", @selector(shopAddOne:));
     one.frame = CGRectMake(x, y, cw, 40);
     stylePrimary(one);
     [v addSubview:one];
     y += 48;
 
-    UIButton *all = makeButton(@"全部加入背包（按上面的等级）", @selector(itemsAll:));
+    UIButton *all = makeButton(@"Add all to backpack (at the level above)", @selector(itemsAll:));
     all.frame = CGRectMake(x, y, cw, 40);
     stylePrimary(all);
     [v addSubview:all];
     y += 48;
 
-    UIButton *clr = makeButton(@"清空背包", @selector(itemsClear:));
+    UIButton *clr = makeButton(@"Clear backpack", @selector(itemsClear:));
     clr.frame = CGRectMake(x, y, cw, 40);
     styleDanger(clr);
     [v addSubview:clr];
     y += 48;
 
     UILabel *tip = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 44)];
-    tip.text = @"滚轮里选中一个物品 → 「加入选中物品」只加它；「全部加入背包」按等级刷全套。";
+    tip.text = @"Pick an item on the wheel → \"Add selected item\" adds only that one; \"Add all to backpack\" adds the full set at the chosen level.";
     tip.numberOfLines = 0;
     tip.font = [UIFont systemFontOfSize:12];
     tip.textColor = [UIColor colorWithWhite:1 alpha:0.6];
@@ -1731,17 +1731,17 @@ static UIView *build_page_shop(CGFloat w) {
     return v;
 }
 
-// ---- 抽奖页：符号锁定 / 品质锁定 / 概率模式 / 每波次数 / 小丑核心 / 小丑英雄 ----
+// ---- Draw page: symbol lock / grade lock / odds mode / spins per wave / Joker cores / Jester heroes ----
 static UIView *build_page_draw(CGFloat w) {
     UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 620)];
     v.backgroundColor = [UIColor clearColor];
     CGFloat x = 14, y = 8, cw = w - 28;
 
-    // 符号锁定整段删除：与老虎机页「必中大奖」重复
-    y = addSectionTitle(v, x, y, cw, @"品质锁定");
+    // Symbol lock section removed: duplicates "Jackpot" on the slot machine page
+    y = addSectionTitle(v, x, y, cw, @"Grade lock");
     g_gradeRow = [[UIView alloc] initWithFrame:CGRectMake(x, y, cw, 100)];
     [v addSubview:g_gradeRow];
-    NSArray *gradeNames = @[ @"关", @"普通", @"高级", @"稀有", @"传说", @"棱彩" ];
+    NSArray *gradeNames = @[ @"Off", @"Normal", @"Advanced", @"Rare", @"Legendary", @"Prism" ];
     CGFloat bw3 = (cw - 2 * 8) / 3;
     for (NSInteger i = 0; i < (NSInteger)gradeNames.count; i++) {
         UIButton *b = makeButton(gradeNames[i], @selector(gradeLockTapped:));
@@ -1754,8 +1754,8 @@ static UIView *build_page_draw(CGFloat w) {
     }
     y += 108;
 
-    y = addSectionTitle(v, x, y, cw, @"概率模式（关掉品质锁定后生效）");
-    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[ @"原版", @"好运", @"逆天", @"均衡" ]];
+    y = addSectionTitle(v, x, y, cw, @"Odds mode (only while grade lock is off)");
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[ @"Original", @"Lucky", @"Insane", @"Balanced" ]];
     seg.frame = CGRectMake(x, y, cw, 34);
     seg.selectedSegmentIndex = g_luckTier;
     styleSegment(seg);
@@ -1763,27 +1763,27 @@ static UIView *build_page_draw(CGFloat w) {
     [v addSubview:seg];
     y += 44;
 
-    y = addSectionTitle(v, x, y, cw, @"每波抽奖次数");
+    y = addSectionTitle(v, x, y, cw, @"Spins per wave");
     g_spinsWaveLabel = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw - 140, 40)];
     g_spinsWaveLabel.font = [UIFont boldSystemFontOfSize:17];
     g_spinsWaveLabel.textColor = accent();
-    g_spinsWaveLabel.text = g_spinsWave > 0 ? [NSString stringWithFormat:@"当前：%ld 次/波", (long)g_spinsWave] : @"当前：默认";
+    g_spinsWaveLabel.text = g_spinsWave > 0 ? [NSString stringWithFormat:@"Current: %ld per wave", (long)g_spinsWave] : @"Current: default";
     [v addSubview:g_spinsWaveLabel];
-    UIButton *minus = makeButton(@"－5", @selector(spinsWaveDelta:));
+    UIButton *minus = makeButton(@"−5", @selector(spinsWaveDelta:));
     minus.tag = -5;
     minus.frame = CGRectMake(x + cw - 132, y, 60, 40);
     [v addSubview:minus];
-    UIButton *plus = makeButton(@"＋5", @selector(spinsWaveDelta:));
+    UIButton *plus = makeButton(@"+5", @selector(spinsWaveDelta:));
     plus.tag = 5;
     plus.frame = CGRectMake(x + cw - 64, y, 64, 40);
     plus.backgroundColor = accent();
     [v addSubview:plus];
     y += 50;
 
-    y = addSectionTitle(v, x, y, cw, @"小丑核心");
+    y = addSectionTitle(v, x, y, cw, @"Joker cores");
     g_jokerRow = [[UIView alloc] initWithFrame:CGRectMake(x, y, cw, 100)];
     [v addSubview:g_jokerRow];
-    NSArray *jokerNames = @[ @"小丑种子", @"百搭小丑", @"黑签", @"丑的微笑" ];
+    NSArray *jokerNames = @[ @"Joker Seed", @"Wildcard", @"Ban Stamp", @"Joker's Grin" ];
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *b = makeButton(jokerNames[i], @selector(jokerTapped:));
         b.tag = 300 + i;
@@ -1796,7 +1796,7 @@ static UIView *build_page_draw(CGFloat w) {
     y += 108;
 
     UILabel *jl = [[UILabel alloc] initWithFrame:CGRectMake(x, y, 220, 31)];
-    jl.text = @"直接把战场单位变成小丑";
+    jl.text = @"Turn field units into Jesters";
     jl.font = [UIFont systemFontOfSize:15];
     jl.textColor = txtPrimary();
     [v addSubview:jl];
@@ -1808,15 +1808,15 @@ static UIView *build_page_draw(CGFloat w) {
     y += 44;
 
     UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 40)];
-    hint.text = @"品质锁定时概率模式不生效；关掉立即还原。";
+    hint.text = @"Odds mode has no effect while grade lock is on; turning it off restores the original at once.";
     hint.numberOfLines = 0;
     hint.font = [UIFont systemFontOfSize:12];
     hint.textColor = txtDim();
     [v addSubview:hint];
     y += 46;
 
-    y = addSectionTitle(v, x, y, cw, @"命运石");
-    UIButton *stoneBtn = makeButton(@"一键完成命运石任务", @selector(stoneQuestDone:));
+    y = addSectionTitle(v, x, y, cw, @"Fate Stones");
+    UIButton *stoneBtn = makeButton(@"Complete Fate Stone quests", @selector(stoneQuestDone:));
     stoneBtn.frame = CGRectMake(x, y, cw, 42);
     stoneBtn.backgroundColor = accent();
     [stoneBtn setTitleColor:inkOnGold() forState:UIControlStateNormal];
@@ -1827,13 +1827,13 @@ static UIView *build_page_draw(CGFloat w) {
     return v;
 }
 
-// ---- 开关页：14 项 ----
+// ---- Switches page: 14 entries ----
 static UIView *build_page_sw(CGFloat w) {
     UIView *v = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 560)];
     v.backgroundColor = [UIColor clearColor];
     CGFloat x = 14, y = 8, cw = w - 28;
 
-    y = addSectionTitle(v, x, y, cw, @"一键开关（改动实时生效）");
+    y = addSectionTitle(v, x, y, cw, @"Switches (changes apply immediately)");
     for (int i = 0; i < kSwCount; i++) {
         UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(x, y + 6, cw - 70, 26)];
         l.text = swLabel(i);
@@ -1851,7 +1851,7 @@ static UIView *build_page_sw(CGFloat w) {
         y += 44;
     }
     UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(x, y + 4, cw, 60)];
-    hint.text = @"金币/血量/次数类是每帧补写；容量与商店类包游戏取值函数，关掉即还原。";
+    hint.text = @"Gold/HP/count switches are rewritten every frame; capacity and shop switches wrap the game's getters and revert when turned off.";
     hint.numberOfLines = 0;
     hint.font = [UIFont systemFontOfSize:12];
     hint.textColor = txtDim();
@@ -1862,7 +1862,7 @@ static UIView *build_page_sw(CGFloat w) {
     return v;
 }
 
-// ---- 存档页 ----
+// ---- Save page ----
 static UIButton *wideButton(NSString *title, SEL action, CGFloat x, CGFloat y, CGFloat w, BOOL primary) {
     UIButton *b = makeButton(title, action);
     b.frame = CGRectMake(x, y, w, 46);
@@ -1878,24 +1878,24 @@ static UIView *build_page_save(CGFloat w) {
     v.backgroundColor = [UIColor clearColor];
     CGFloat x = 14, y = 8, cw = w - 28;
 
-    y = addSectionTitle(v, x, y, cw, @"存档");
-    [v addSubview:wideButton(@"立即存档", @selector(saveNow:), x, y, cw, YES)];
+    y = addSectionTitle(v, x, y, cw, @"Save");
+    [v addSubview:wideButton(@"Save now", @selector(saveNow:), x, y, cw, YES)];
     y += 56;
-    [v addSubview:wideButton(@"导出存档到本地", @selector(exportSave:), x, y, cw, NO)];
+    [v addSubview:wideButton(@"Export save file", @selector(exportSave:), x, y, cw, NO)];
     y += 56;
-    [v addSubview:wideButton(@"从文件恢复存档", @selector(importSave:), x, y, cw, NO)];
+    [v addSubview:wideButton(@"Restore save from file", @selector(importSave:), x, y, cw, NO)];
     y += 56;
 
     UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(x, y, cw, 60)];
-    hint.text = @"导出：先点「立即存档」，再导出 .sbsave（弹分享面板，存到「文件」即可）；\n恢复：选 .sbsave 文件，覆盖前自动留 .sb_before 备份，重进游戏生效。";
+    hint.text = @"Export: tap \"Save now\" first, then export the .sbsave (store it in Files);\nRestore: choose a .sbsave file; a .sb_before backup is kept, restart the game to apply.";
     hint.numberOfLines = 0;
     hint.font = [UIFont systemFontOfSize:12];
     hint.textColor = txtDim();
     [v addSubview:hint];
     y += 66;
 
-    y = addSectionTitle(v, x, y, cw, @"重置");
-    UIButton *rst = wideButton(@"恢复默认设置（关掉全部修改）", @selector(saveDefaults:), x, y, cw, NO);
+    y = addSectionTitle(v, x, y, cw, @"Reset");
+    UIButton *rst = wideButton(@"Restore defaults (turn off all changes)", @selector(saveDefaults:), x, y, cw, NO);
     styleDanger(rst);
     [v addSubview:rst];
     y += 60;
@@ -1904,11 +1904,11 @@ static UIView *build_page_save(CGFloat w) {
     return v;
 }
 
-// ---- 三页面板 ----
+// ---- Tabbed panel ----
 static UISegmentedControl *g_tab = nil;
 
 static void show_page(NSInteger idx) {
-    // 0 全局 / 1 老虎机(含抽奖) / 2 单位 / 3 商店 / 4 存档
+    // 0 global / 1 slot machine (incl. draw) / 2 units / 3 shop / 4 save
     g_pageRes.hidden = (idx != 0);
     g_pageSlot.hidden = (idx != 1);
     g_pageUnit.hidden = (idx != 2);
@@ -1925,16 +1925,16 @@ static void refresh_hook_status(void) {
     if (!g_hookLabel) return;
     dispatch_async(dispatch_get_main_queue(), ^{
 #ifdef SB_NO_HOOK
-        g_hookLabel.text = @"纯 Lua 后端 · 无需 JIT（靠游戏内 trainer_backend.lua）";
+        g_hookLabel.text = @"Pure Lua backend · no JIT needed (uses the in-game trainer_backend.lua)";
         g_hookLabel.textColor = [UIColor colorWithRed:0.2 green:0.7 blue:0.3 alpha:1];
 #else
-        g_hookLabel.text = g_hookReady ? @"已注入 · 修改实时生效" : @"等待注入…（进一局后生效）";
+        g_hookLabel.text = g_hookReady ? @"Injected · changes apply immediately" : @"Waiting for injection… (active once a run starts)";
         g_hookLabel.textColor = g_hookReady ? [UIColor colorWithRed:0.2 green:0.7 blue:0.3 alpha:1] : [UIColor secondaryLabelColor];
 #endif
     });
 }
 
-// 把若干开关追加到已有页面底部（idxList 是 swKey/swLabel 的下标）
+// Append switches to the bottom of an existing page (idxList holds swKey/swLabel indices)
 static CGFloat append_switches(UIView *v, CGFloat w, NSArray *idxList, CGFloat y, NSString *title) {
     CGFloat x = 14, cw = w - 28;
     y = addSectionTitle(v, x, y, cw, title);
@@ -1980,7 +1980,7 @@ static void close_panel(void) {
 static void toggle_panel(void) {
     g_open = !g_open;
     if (g_open) {
-        // 后端 catalog 现在按需写，打开面板要一份最新的
+        // The backend now writes the catalog on demand, so request a fresh one when the panel opens
         g_cmd = @"catalog";
         g_arg = nil;
         g_arg2 = nil;
@@ -1991,7 +1991,7 @@ static void toggle_panel(void) {
 }
 
 static UIView *build_panel(CGRect bounds) {
-    // 不再铺满屏宽：最宽 820，居中
+    // No longer fills the screen width: 820 at most, centered
     CGFloat w = MIN(bounds.size.width - 24, 820);
     CGFloat ph = MIN(bounds.size.height - 56, 780);
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, ph)];
@@ -2014,13 +2014,13 @@ static UIView *build_panel(CGRect bounds) {
     }
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(18, 10, w - 80, 26)];
-    title.text = @"SLOTBOUND 修改器";
+    title.text = @"SLOTBOUND Trainer";
     title.font = [UIFont boldSystemFontOfSize:19];
     title.textColor = accent();
     [panel addSubview:title];
 
     UILabel *ver = [[UILabel alloc] initWithFrame:CGRectMake(18, 36, w - 80, 14)];
-    ver.text = [NSString stringWithFormat:@"%s · 金色按钮是主操作", SB_PANEL_VERSION];
+    ver.text = [NSString stringWithFormat:@"%s · gold buttons are the main actions", SB_PANEL_VERSION];
     ver.font = [UIFont systemFontOfSize:11];
     ver.textColor = txtDim();
     [panel addSubview:ver];
@@ -2037,25 +2037,25 @@ static UIView *build_panel(CGRect bounds) {
     [panel addSubview:g_hookLabel];
     refresh_hook_status();
 
-    g_tab = [[UISegmentedControl alloc] initWithItems:@[ @"全局", @"老虎机", @"单位", @"商店", @"存档" ]];
+    g_tab = [[UISegmentedControl alloc] initWithItems:@[ @"Global", @"Slots", @"Units", @"Shop", @"Save" ]];
     g_tab.frame = CGRectMake(16, 74, w - 32, 34);
     g_tab.selectedSegmentIndex = 0;
     styleSegment(g_tab);
     [g_tab addTarget:[CheatsOverlay class] action:@selector(tabChanged:) forControlEvents:UIControlEventValueChanged];
     [panel addSubview:g_tab];
 
-    // 页签下面一条金线，和内容分开
+    // A gold line below the tabs separates them from the content
     UIView *headLine = [[UIView alloc] initWithFrame:CGRectMake(0, 116, w, 1)];
     headLine.backgroundColor = [accent() colorWithAlphaComponent:0.22];
     [panel addSubview:headLine];
 
-    // 点空白处收键盘（点在输入框上不收，否则刚点就失焦）
+    // Tap an empty area to dismiss the keyboard (not when tapping a text field, or it would lose focus immediately)
     UITapGestureRecognizer *tapBg = [[UITapGestureRecognizer alloc]
         initWithTarget:[CheatsOverlay class] action:@selector(panelTapped:)];
     tapBg.cancelsTouchesInView = NO;
     [panel addGestureRecognizer:tapBg];
 
-    // 四个页面各自一个 UIScrollView：各自独立滚动、独立回弹
+    // One UIScrollView per page: independent scrolling and bouncing
     CGRect srect = CGRectMake(0, 118, w, ph - 118 - 26);
     UIScrollView *(^mkscroll)(void) = ^UIScrollView *{
         UIScrollView *s = [[UIScrollView alloc] initWithFrame:srect];
@@ -2063,8 +2063,8 @@ static UIView *build_panel(CGRect bounds) {
         s.alwaysBounceVertical = YES;
         s.showsVerticalScrollIndicator = YES;
         s.indicatorStyle = UIScrollViewIndicatorStyleWhite;
-        s.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag; // 拖动就收键盘
-        s.delaysContentTouches = NO;   // 按钮立刻响应，不等 150ms 手势判定
+        s.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag; // dragging dismisses the keyboard
+        s.delaysContentTouches = NO;   // buttons respond immediately instead of waiting 150ms for gesture recognition
         [panel addSubview:s];
         return s;
     };
@@ -2074,21 +2074,21 @@ static UIView *build_panel(CGRect bounds) {
     g_scrollShop = mkscroll();
     g_scrollSave = mkscroll();
 
-    // 每页单独 try：某一页写崩了也不至于整个 app 起不来
-    // 归并：开关按功能散到各页，抽奖区并入老虎机页
+    // Separate try per page: a broken page must not keep the whole app from launching
+    // Merged: switches are spread over the pages by function, the draw section is part of the slot machine page
     @try {
         g_pageRes = build_page_res(w - 28);
-        // 页面顶部插一个「一键恢复原版」：整体下移 62pt，按钮独占首行
+        // Insert a "restore original" button at the top: shift everything down by 62pt, the button gets its own row
         CGFloat pw = w - 28, shift = 62;
         for (UIView *sv in g_pageRes.subviews) {
             CGRect f = sv.frame; f.origin.y += shift; sv.frame = f;
         }
         g_pageRes.frame = CGRectMake(0, 0, pw, g_pageRes.frame.size.height + shift);
-        UIButton *rst = wideButton(@"一键恢复所有改动（回到原版）", @selector(resetAllTapped:), 14, 8, pw - 28, NO);
+        UIButton *rst = wideButton(@"Undo all changes (back to original)", @selector(resetAllTapped:), 14, 8, pw - 28, NO);
         [g_pageRes addSubview:rst];
         append_switches(g_pageRes, pw,
                         @[ @(swIndex(@"start_bonus")), @(swIndex(@"basehp_lock")) ],
-                        g_pageRes.frame.size.height + 6, @"开关");
+                        g_pageRes.frame.size.height + 6, @"Switches");
     }
     @catch (NSException *e) { NSLog(@"[SBTrainer] page RES: %@", e.reason); g_pageRes = [[UIView alloc] initWithFrame:CGRectZero]; }
     @try {
@@ -2096,7 +2096,7 @@ static UIView *build_panel(CGRect bounds) {
         CGFloat y = append_switches(g_pageSlot, w - 28,
                         @[ @(swIndex(@"free_spin")), @(swIndex(@"reroll_lock")),
                            @(swIndex(@"speed_mul")), @(swIndex(@"auto_wave")) ],
-                        g_pageSlot.frame.size.height + 6, @"开关");
+                        g_pageSlot.frame.size.height + 6, @"Switches");
         UIView *draw = build_page_draw(w - 28);
         draw.frame = CGRectMake(0, y + 4, w - 28, draw.frame.size.height);
         [g_pageSlot addSubview:draw];
@@ -2106,14 +2106,14 @@ static UIView *build_panel(CGRect bounds) {
     @try {
         g_pageUnit = build_page_unit(w - 28);
         append_switches(g_pageUnit, w - 28, @[ @(swIndex(@"unit_cap")) ],
-                        g_pageUnit.frame.size.height + 6, @"开关");
+                        g_pageUnit.frame.size.height + 6, @"Switches");
     }
     @catch (NSException *e) { NSLog(@"[SBTrainer] page UNIT: %@", e.reason); g_pageUnit = [[UIView alloc] initWithFrame:CGRectZero]; }
     @try {
         g_pageShop = build_page_shop(w - 28);
         append_switches(g_pageShop, w - 28,
                         @[ @(swIndex(@"item_cap")), @(swIndex(@"shop_free")) ],
-                        g_pageShop.frame.size.height + 6, @"开关");
+                        g_pageShop.frame.size.height + 6, @"Switches");
     }
     @catch (NSException *e) { NSLog(@"[SBTrainer] page SHOP: %@", e.reason); g_pageShop = [[UIView alloc] initWithFrame:CGRectZero]; }
     @try { g_pageSave = build_page_save(w - 28); }
@@ -2129,11 +2129,11 @@ static UIView *build_panel(CGRect bounds) {
     g_scrollShop.contentSize = g_pageShop.frame.size;
     g_scrollSave.contentSize = g_pageSave.frame.size;
 
-    // 左下角：项目主页（点一下开浏览器）
+    // Bottom left: project page (tap to open the browser)
     UIButton *link = [UIButton buttonWithType:UIButtonTypeSystem];
     link.frame = CGRectMake(14, ph - 24, w - 28, 22);
     link.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    [link setTitle:@"项目主页 · github.com/Yakult00/Slotbound-iOS" forState:UIControlStateNormal];
+    [link setTitle:@"Project page · github.com/Yakult00/Slotbound-iOS" forState:UIControlStateNormal];
     [link setTitleColor:[accent() colorWithAlphaComponent:0.85] forState:UIControlStateNormal];
     link.titleLabel.font = [UIFont systemFontOfSize:11];
     [link addTarget:[CheatsOverlay class] action:@selector(linkTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -2143,7 +2143,7 @@ static UIView *build_panel(CGRect bounds) {
     return panel;
 }
 
-#pragma mark - 存档导出 / 导入（单文件 .sbsave）
+#pragma mark - Save export / import (single .sbsave file)
 
 static NSString *sb_save_dir(void) {
     NSString *base = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
@@ -2155,9 +2155,9 @@ static NSString *sb_save_dir(void) {
     return [base stringByAppendingPathComponent:@"slotbound_full"];
 }
 
-// g_win 是那个 44x44 的悬浮按钮窗口（windowLevel=Alert+1），
-// 从它 rootViewController 上 present 会把弹层压进 44x44 的角落，
-// 所以这里优先挑 SDL 主窗口（896x414 那个），找不到再退回 g_win。
+// g_win is the 44x44 floating button window (windowLevel=Alert+1);
+// presenting from its rootViewController would squeeze the sheet into that 44x44 corner,
+// so prefer the SDL main window (the 896x414 one) and fall back to g_win only if it is not found.
 static UIViewController *sb_top_vc(void) {
     UIWindow *host = nil;
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
@@ -2183,9 +2183,9 @@ static SBSaveImporter *g_saveImporter = nil;
     BOOL scoped = [u startAccessingSecurityScopedResource];
     NSData *d = [NSData dataWithContentsOfURL:u];
     if (scoped) [u stopAccessingSecurityScopedResource];
-    if (!d || d.length == 0) { show_toast(@"⚠ 读不到这个文件"); return; }
+    if (!d || d.length == 0) { show_toast(@"⚠ Cannot read this file"); return; }
     id obj = [NSPropertyListSerialization propertyListWithData:d options:NSPropertyListImmutable format:NULL error:NULL];
-    if (![obj isKindOfClass:[NSDictionary class]]) { show_toast(@"⚠ 不是有效的存档文件"); return; }
+    if (![obj isKindOfClass:[NSDictionary class]]) { show_toast(@"⚠ Not a valid save file"); return; }
     NSDictionary *blob = (NSDictionary *)obj;
     NSString *dir = sb_save_dir();
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -2200,14 +2200,14 @@ static SBSaveImporter *g_saveImporter = nil;
         if (cur) [cur writeToFile:[dst stringByAppendingString:@".sb_before"] atomically:YES];
         if ([data writeToFile:dst atomically:YES]) n++;
     }
-    show_toast(n > 0 ? [NSString stringWithFormat:@"✓ 已恢复 %ld 个文件，杀掉游戏重进生效", (long)n]
-                     : @"⚠ 文件里没有可恢复的内容");
+    show_toast(n > 0 ? [NSString stringWithFormat:@"✓ Restored %ld file(s), force-quit and reopen the game", (long)n]
+                     : @"⚠ Nothing to restore in this file");
     NSLog(@"[SBSave] import ok n=%ld", (long)n);
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)c { g_saveImporter = nil; }
 @end
 
-// 导出用的 delegate：只提示，绝不回写存档（不能再复用 SBSaveImporter）
+// Delegate for exporting: only shows a toast, never writes the save back (SBSaveImporter must not be reused here)
 @interface SBExportDelegate : NSObject <UIDocumentPickerDelegate>
 @end
 static SBExportDelegate *g_exportDelegate = nil;
@@ -2215,7 +2215,7 @@ static SBExportDelegate *g_exportDelegate = nil;
 @implementation SBExportDelegate
 - (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSLog(@"[SBSave] export picked %@", urls.firstObject);
-    show_toast(@"✓ 存档已保存到所选位置");
+    show_toast(@"✓ Save stored at the chosen location");
     g_exportDelegate = nil;
     if (g_win) g_win.hidden = NO;
 }
@@ -2225,7 +2225,7 @@ static SBExportDelegate *g_exportDelegate = nil;
 }
 @end
 
-// ---- CheatsOverlay 实现 ----
+// ---- CheatsOverlay implementation ----
 @implementation CheatsOverlay
 
 + (instancetype)shared {
@@ -2262,27 +2262,27 @@ static SBExportDelegate *g_exportDelegate = nil;
 + (void)coinAdd:(UIButton *)b { g_coinAdd = b.tag; write_cheats(); }
 + (void)coinSet:(UIButton *)b { g_coinSet = b.tag; write_cheats(); }
 + (void)waveAdd:(UIButton *)b {
-    if (g_lastWave < 0) { show_toast(@"⚠ 还没读到波次，先进一局"); return; }
+    if (g_lastWave < 0) { show_toast(@"⚠ Wave not known yet, start a run first"); return; }
     long long target = g_lastWave + b.tag;
     if (target < 1) target = 1;
     g_waveSet = target;
     write_cheats();
-    show_toast([NSString stringWithFormat:@"✓ 已请求跳到第 %lld 波", target]);
+    show_toast([NSString stringWithFormat:@"✓ Requested jump to wave %lld", target]);
 }
 + (void)waveQuick:(UIButton *)b {
     g_waveSet = b.tag;
     write_cheats();
-    show_toast([NSString stringWithFormat:@"✓ 已请求跳到第 %lld 波", (long long)b.tag]);
+    show_toast([NSString stringWithFormat:@"✓ Requested jump to wave %lld", (long long)b.tag]);
 }
 + (void)waveSetText:(id)s {
     long long v = (long long)[g_waveField.text longLongValue];
     if (v <= 0) return;
     g_waveSet = v;
     write_cheats();
-    show_toast([NSString stringWithFormat:@"✓ 已请求跳到第 %lld 波", v]);
+    show_toast([NSString stringWithFormat:@"✓ Requested jump to wave %lld", v]);
 }
 
-// ---- 自定义数值（读输入框）----
+// ---- Custom values (read from the text fields) ----
 + (void)coinSetText:(id)s {
     long long v = (long long)[[g_coinField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] longLongValue];
     if (v <= 0) return;
@@ -2313,9 +2313,9 @@ static SBExportDelegate *g_exportDelegate = nil;
 }
 + (void)itemsClear:(id)s { send_command(@"items_clear", nil, nil); }
 
-// 商店页：只加滚轮里选中的那一个物品
+// Shop page: add only the item selected on the wheel
 + (void)shopAddOne:(id)s {
-    if (!g_items || g_items.count == 0) { show_toast(@"⚠ 物品表未就绪，重开面板试试"); return; }
+    if (!g_items || g_items.count == 0) { show_toast(@"⚠ Item list not ready, try reopening the panel"); return; }
     NSInteger row = g_shopPicker ? [g_shopPicker selectedRowInComponent:0] : 0;
     if (row < 0 || row >= (NSInteger)g_items.count) return;
     NSDictionary *d = g_items[row];
@@ -2326,12 +2326,12 @@ static SBExportDelegate *g_exportDelegate = nil;
     if (maxL < 1) maxL = 1;
     if (lv > maxL) lv = maxL;
     send_command(@"add_item", [NSString stringWithFormat:@"\"%@\"", idStr], [NSString stringWithFormat:@"%lld", lv]);
-    show_toast([NSString stringWithFormat:@"✓ 已加入 %@ Lv%lld", idStr, lv]);
+    show_toast([NSString stringWithFormat:@"✓ Added %@ Lv%lld", idStr, lv]);
 }
 
 + (void)btnDown:(UIButton *)b { tap_haptic(); }
 
-// 点面板空白处收键盘（点输入框本身不处理，否则一点就失焦）
+// Tap an empty area of the panel to dismiss the keyboard (ignore taps on the text field itself, or it would lose focus immediately)
 + (void)panelTapped:(UITapGestureRecognizer *)g {
     if (!g_panel) return;
     CGPoint p = [g locationInView:g_panel];
@@ -2357,7 +2357,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     write_cheats();
 }
 
-// 老虎机页：把滚轮选中的核心加进当前 run（= 老虎机抽到它）
+// Slot machine page: put the core selected on the wheel into the current run (= as if drawn by the slot machine)
 + (void)addCoreTapped:(UIButton *)b {
     if (!g_cores || g_cores.count == 0) return;
     NSInteger row = g_corePicker ? [g_corePicker selectedRowInComponent:0] : 0;
@@ -2374,7 +2374,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     write_cheats();
 }
 
-// 关卡 / 无尽：把 6 关 × 3 难度全部写成已通关（存档层），退出重进后选关界面全开
+// Stages / Endless: mark all 6 stages × 3 difficulties as cleared (save layer); after restarting, everything is open in the stage selection
 + (void)unlockAllStages:(UIButton *)b {
     g_runLua =
         @"local S=require('src.save'); local t=S.load(); "
@@ -2390,7 +2390,7 @@ static SBExportDelegate *g_exportDelegate = nil;
          "if not ok then love.filesystem.write(S._lastSavePath,S.serialize(t)) end";
     write_cheats();
     tap_haptic();
-    show_toast(@"✓ 已解锁全部关卡（含无尽），重新进入游戏生效");
+    show_toast(@"✓ All stages unlocked (incl. Endless), restart the game to apply");
 }
 
 + (void)stoneQuestDone:(UIButton *)b {
@@ -2408,7 +2408,7 @@ static SBExportDelegate *g_exportDelegate = nil;
          "return 'ok:' .. n end)()";
     write_cheats();
     tap_haptic();
-    show_toast(@"✓ 已一键完成命运石任务");
+    show_toast(@"✓ Fate Stone quests completed");
 }
 
 + (void)jungsuAdd:(UIButton *)b {
@@ -2442,7 +2442,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     if (sw.isOn) { if (!g_jackpot) g_jackpot = @"W"; }
     else {
         g_jackpot = nil;
-        // 关掉大奖时把符号按钮的高亮也清掉
+        // When the jackpot is turned off, also clear the highlight of the symbol buttons
         for (UIView *sv in g_pageSlot.subviews) {
             if ([sv isKindOfClass:[UIButton class]]) {
                 sv.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1];
@@ -2456,7 +2456,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     NSArray *defs = symDefs();
     if (b.tag < 0 || b.tag >= (NSInteger)defs.count) return;
     g_jackpot = defs[b.tag][@"key"];
-    if (g_jackpotSwitch) g_jackpotSwitch.on = YES; // 选了符号 = 开大奖
+    if (g_jackpotSwitch) g_jackpotSwitch.on = YES; // choosing a symbol = turning the jackpot on
     for (UIView *sv in b.superview.subviews) {
         if ([sv isKindOfClass:[UIButton class]]) {
             UIButton *btn = (UIButton *)sv;
@@ -2467,7 +2467,7 @@ static SBExportDelegate *g_exportDelegate = nil;
 }
 
 + (void)absorbAction:(UIButton *)b {
-    // 全部走后端：后端知道怎么找"当前选中单位"，比在面板里拼 Lua 靠谱
+    // Everything goes through the backend: it knows how to find the "selected unit", more reliable than assembling Lua in the panel
     if (b.tag >= 100) {
         send_command(@"set_absorb_lv", [NSString stringWithFormat:@"%ld", (long)b.tag], nil);
     } else {
@@ -2485,13 +2485,13 @@ static SBExportDelegate *g_exportDelegate = nil;
     send_command(@"mul_stat", [NSString stringWithFormat:@"\"%@\"", keys[b.tag]], @"2");
 }
 
-// 主动技能冷却：tag = 秒数×10（1=0.1s, 5=0.5s, 10=1s, 20=2s），-10 = 恢复原版。
+// Active skill cooldown: tag = seconds×10 (1=0.1s, 5=0.5s, 10=1s, 20=2s), -10 = restore original.
 + (void)cdSet:(UIButton *)b {
     double sec = b.tag / 10.0;
     send_command(@"set_skill_cd", [NSString stringWithFormat:@"%g", sec], nil);
 }
 
-// 被动技能参数微调：tag = idx*2（−）/ idx*2+1（+）。
+// Passive skill parameter adjustment: tag = idx*2 (−) / idx*2+1 (+).
 + (void)skillParamDelta:(UIButton *)b {
     NSArray *defs = skillParamDefs();
     NSInteger idx = b.tag / 2;
@@ -2506,7 +2506,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     send_command(@"set_passive", [NSString stringWithFormat:@"\"%@\"", key], [NSString stringWithFormat:@"%g", nv]);
 }
 
-// 被动技能参数恢复原版。
+// Restore the original passive skill parameter.
 + (void)skillParamReset:(UIButton *)b {
     NSArray *defs = skillParamDefs();
     if (b.tag < 0 || b.tag >= (NSInteger)defs.count) return;
@@ -2521,9 +2521,9 @@ static SBExportDelegate *g_exportDelegate = nil;
     g_pickerKind = sc.selectedSegmentIndex;
     if (g_picker) [g_picker reloadAllComponents];
     if (g_shopPicker) [g_shopPicker reloadAllComponents];
-    // 物品那档「删除」删的是滚轮选中的那件，其他档删第 1 个
-    if (g_replaceBtn) [g_replaceBtn setTitle:(g_pickerKind == 2 ? @"替换该物品" : @"替换第1个") forState:UIControlStateNormal];
-    if (g_deleteBtn) [g_deleteBtn setTitle:(g_pickerKind == 2 ? @"删除该物品" : @"删除第1个") forState:UIControlStateNormal];
+    // For items, "Delete" removes the one selected on the wheel; for the other kinds it removes the first one
+    if (g_replaceBtn) [g_replaceBtn setTitle:(g_pickerKind == 2 ? @"Replace this item" : @"Replace first") forState:UIControlStateNormal];
+    if (g_deleteBtn) [g_deleteBtn setTitle:(g_pickerKind == 2 ? @"Delete this item" : @"Delete first") forState:UIControlStateNormal];
 }
 
 + (NSMutableArray *)pickerArray {
@@ -2591,7 +2591,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     }
 }
 
-// ---- 抽奖 / 开关 / 存档 交互 ----
+// ---- Draw / switches / save interaction ----
 + (void)symLockTapped:(UIButton *)b {
     g_symLock = (NSInteger)b.tag - 100;
     restyleRow(g_symRow, 100, g_symLock);
@@ -2618,7 +2618,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     if (v < 0) v = 0;
     if (v > 99) v = 99;
     g_spinsWave = v;
-    g_spinsWaveLabel.text = v > 0 ? [NSString stringWithFormat:@"当前：%ld 次/波", (long)v] : @"当前：默认";
+    g_spinsWaveLabel.text = v > 0 ? [NSString stringWithFormat:@"Current: %ld per wave", (long)v] : @"Current: default";
     write_cheats();
     tap_haptic();
 }
@@ -2663,25 +2663,25 @@ static SBExportDelegate *g_exportDelegate = nil;
         NSData *d = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:n]];
         if (d && d.length) blob[n] = d;
     }
-    if (blob.count == 0) { show_toast(@"⚠ 还没存档，先点「立即存档」"); return; }
+    if (blob.count == 0) { show_toast(@"⚠ No save yet, tap \"Save now\" first"); return; }
     NSData *pl = [NSPropertyListSerialization dataWithPropertyList:blob
                                                             format:NSPropertyListBinaryFormat_v1_0
                                                            options:0 error:NULL];
-    if (!pl) { show_toast(@"⚠ 打包失败"); return; }
+    if (!pl) { show_toast(@"⚠ Packing failed"); return; }
     NSDateFormatter *df = [NSDateFormatter new];
     df.dateFormat = @"yyyyMMdd_HHmmss";
-    NSString *name = [NSString stringWithFormat:@"SlotBound存档_%@.sbsave", [df stringFromDate:[NSDate date]]];
+    NSString *name = [NSString stringWithFormat:@"SlotBound-save_%@.sbsave", [df stringFromDate:[NSDate date]]];
     NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
     [[NSFileManager defaultManager] createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:NULL];
     NSString *out = [docs stringByAppendingPathComponent:name];
-    if (![pl writeToFile:out atomically:YES]) { show_toast(@"⚠ 写入失败"); return; }
+    if (![pl writeToFile:out atomically:YES]) { show_toast(@"⚠ Writing failed"); return; }
     NSLog(@"[SBSave] export %@ %lu B", out, (unsigned long)pl.length);
     UIViewController *top = sb_top_vc();
-    if (!top) { show_toast([NSString stringWithFormat:@"已导出到 Documents/%@", name]); return; }
-    if (g_win) g_win.hidden = YES;   // 44x44 悬浮按钮窗口别压在弹层上
+    if (!top) { show_toast([NSString stringWithFormat:@"Exported to Documents/%@", name]); return; }
+    if (g_win) g_win.hidden = YES;   // keep the 44x44 floating button window from covering the sheet
     NSURL *fileURL = [NSURL fileURLWithPath:out];
     if (@available(iOS 14.0, *)) {
-        // 直接进「存储到文件」：选目录保存，少一次点「存储到文件」
+        // Go straight to "Save to Files": pick a folder and save, one tap less
         UIDocumentPickerViewController *pk =
             [[UIDocumentPickerViewController alloc] initForExportingURLs:@[fileURL] asCopy:YES];
         g_exportDelegate = [SBExportDelegate new];
@@ -2702,8 +2702,8 @@ static SBExportDelegate *g_exportDelegate = nil;
 + (void)importSave:(id)s {
     UIViewController *top = sb_top_vc();
     if (!top) return;
-    // 用老的 initWithDocumentTypes（iOS14 起标记 deprecated，但不需要额外链接
-    // UniformTypeIdentifiers，.sbsave 走 dynamic UTI，仍归 public.data，可被选中）
+    // Uses the old initWithDocumentTypes (deprecated since iOS14, but needs no extra linking
+    // against UniformTypeIdentifiers; .sbsave gets a dynamic UTI that still conforms to public.data, so it is selectable)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     UIDocumentPickerViewController *pk =
@@ -2718,7 +2718,7 @@ static SBExportDelegate *g_exportDelegate = nil;
 
 + (void)saveDefaults:(id)s { [CheatsOverlay doResetAll]; }
 
-// 一键恢复原版：关掉全部开关/锁定/抽奖改动，并清掉一次性命令
+// Restore original: turn off all switches/locks/draw changes and clear one-shot commands
 + (void)doResetAll {
     for (int i = 0; i < kSwCount; i++) g_swOn[i] = NO;
     g_symLock = g_gradeLock = g_luckTier = g_spinsWave = 0;
@@ -2730,7 +2730,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     g_originiteAdd = 0;
     g_cmd = nil; g_arg = nil; g_arg2 = nil;
 
-    // UI 同步：所有页面上的开关回关，锁定开关回关
+    // UI sync: turn off the switches and lock switches on all pages
     NSArray *pages = @[ g_pageRes ?: (id)[NSNull null], g_pageSlot ?: (id)[NSNull null],
                         g_pageUnit ?: (id)[NSNull null], g_pageShop ?: (id)[NSNull null],
                         g_pageSave ?: (id)[NSNull null] ];
@@ -2744,15 +2744,15 @@ static SBExportDelegate *g_exportDelegate = nil;
     g_jungsuLockSwitch.on = g_originiteLockSwitch.on = NO;
 
     send_command(@"reset_all", nil, nil);
-    show_toast(@"✓ 已恢复原版，重开面板后生效");
+    show_toast(@"✓ Original restored, reopen the panel to apply");
 }
 
 + (void)resetAllTapped:(id)s {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"恢复原版游戏"
-                                                              message:@"会关掉全部开关、锁定和抽奖改动，确定？"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Restore original game"
+                                                              message:@"This turns off all switches, locks and draw changes. Continue?"
                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"恢复原版" style:UIAlertActionStyleDestructive
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Restore" style:UIAlertActionStyleDestructive
                                         handler:^(UIAlertAction *a) { [CheatsOverlay doResetAll]; }]];
     UIViewController *vc = g_win ? g_win.rootViewController : nil;
     if (!vc) return;
@@ -2762,18 +2762,18 @@ static SBExportDelegate *g_exportDelegate = nil;
 }
 
 + (void)clearCoresTapped:(id)s {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"清除所有核心"
-                                                              message:@"会移除当前已激活的全部核心（不清背包里的核心图鉴），确定？"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Remove all cores"
+                                                              message:@"This removes all currently active cores (the core collection is kept). Continue?"
                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"全部清除" style:UIAlertActionStyleDestructive
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Remove all" style:UIAlertActionStyleDestructive
                                         handler:^(UIAlertAction *a) {
                                             send_command(@"cores_clear", nil, nil);
-                                            // 命令槽只有一个：catalog 必须延后发，否则会顶掉 cores_clear
+                                            // There is only one command slot: catalog must be sent later or it would replace cores_clear
                                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                                                 send_command(@"catalog", nil, nil);
                                             });
-                                            show_toast(@"✓ 已清除所有核心");
+                                            show_toast(@"✓ All cores removed");
                                         }]];
     UIViewController *vc = g_win ? g_win.rootViewController : nil;
     if (!vc) return;
@@ -2792,7 +2792,7 @@ static SBExportDelegate *g_exportDelegate = nil;
     }
 }
 
-// ---- UIPickerView 数据源 / 代理 ----
+// ---- UIPickerView data source / delegate ----
 - (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)pv { return 1; }
 - (NSInteger)pickerView:(UIPickerView *)pv numberOfRowsInComponent:(NSInteger)component {
     if (pv == g_corePicker) return g_cores ? (NSInteger)g_cores.count : 0;
@@ -2816,19 +2816,19 @@ static SBExportDelegate *g_exportDelegate = nil;
     if (pv == g_corePicker) {
         if (!g_cores || row < 0 || row >= (NSInteger)g_cores.count) return @"";
         NSDictionary *c = g_cores[row];
-        NSString *suffix = [c[@"owned"] intValue] ? @"（已拥有）" : @"";
-        return [NSString stringWithFormat:@"%@ %@ · %@%@", c[@"id"], c[@"name"], zh_rarity(c[@"rarity"]), suffix];
+        NSString *suffix = [c[@"owned"] intValue] ? @" (owned)" : @"";
+        return [NSString stringWithFormat:@"%@ %@ · %@%@", c[@"id"], c[@"name"], rarity_name(c[@"rarity"]), suffix];
     }
     if (pv == g_shopPicker) {
         if (!g_items || row < 0 || row >= (NSInteger)g_items.count) return @"";
         NSDictionary *d = g_items[row];
-        return [NSString stringWithFormat:@"%@ %@（满级%@）", d[@"id"], d[@"name"], d[@"maxLevel"] ?: @"1"];
+        return [NSString stringWithFormat:@"%@ %@ (max %@)", d[@"id"], d[@"name"], d[@"maxLevel"] ?: @"1"];
     }
     NSMutableArray *cur = [CheatsOverlay pickerArray];
     if (!cur || row < 0 || row >= (NSInteger)cur.count) return @"";
     NSDictionary *d = cur[row];
     if (g_pickerKind == 0) return [NSString stringWithFormat:@"%@ %@", d[@"id"], d[@"name"]];
-    return [NSString stringWithFormat:@"%@ %@（满级%@）", d[@"id"], d[@"name"], d[@"maxLevel"] ?: @"1"];
+    return [NSString stringWithFormat:@"%@ %@ (max %@)", d[@"id"], d[@"name"], d[@"maxLevel"] ?: @"1"];
 }
 
 + (void)setup {
@@ -2884,14 +2884,14 @@ static SBExportDelegate *g_exportDelegate = nil;
                                        ps.width, ps.height);
         }
         [root addSubview:g_panel];
-        // 启动对齐：面板状态先写一次，避免后端还停在旧的 cheats_ui.lua 上
+        // Align at launch: write the panel state once so the backend does not stay on the old cheats_ui.lua
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ sb_write_patch(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ write_cheats(); });
 
-        // 面板关着的时候完全不读文件；开着时 1Hz 读状态，并每 2 秒 touch
-        // cheats_alive.txt —— 游戏后端据此决定 1Hz 还是 0.125Hz 写状态文件。
+        // While the panel is closed, read no files at all; while open, read the status at 1Hz and touch
+        // cheats_alive.txt every 2 seconds, which the game backend uses to choose between 1Hz and 0.125Hz status writes.
         [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
             if (!g_open) return;
             read_status();
@@ -2924,13 +2924,13 @@ static void setup_ui(void) {
     [CheatsOverlay setup];
 }
 
-// 延迟初始化线程：等 3 秒让进程完全加载、dyld 完成，再做所有工作。
-// （constructor 时期 _dyld_get_image_header(0) 拿不到符号表，全部返回 NULL；
-//  延迟到游戏跑起来之后再解析，符号表一定在。）
+// Delayed init thread: wait 3 seconds until the process is fully loaded and dyld is done, then do all the work.
+// (During the constructor, _dyld_get_image_header(0) has no symbol table and everything returns NULL;
+//  parsing after the game is running guarantees that the symbol table is there.)
 static void *delayed_init_thread(void *arg) {
     (void)arg;
     sleep(3);
-    // 调试：把符号解析与 hook 结果写到存档目录。纯 C 取 HOME（数据容器根目录）。
+    // Debugging: write the symbol resolution and hook results to the save directory. Plain C, reads HOME (data container root).
     const char *home = getenv("HOME");
     char dbgPath[1024];
     if (home) {
@@ -2952,10 +2952,10 @@ static void *delayed_init_thread(void *arg) {
         }
         STEP("step2 image list done");
     }
-#if 0   // 纯 Lua 后端：后端在 game.love 里，面板只做文件桥。DobbyHook 会改写
-        // lua_pushnumber 所在 __TEXT 页（mprotect 被拒 errno=13，Dobby 仍返回 0），
-        // 之后游戏一调 pushnumber 就 SIGBUS，日志停在 step4 —— 故整段不编译。
-    // 解析 Lua 符号并钩 lua_pushnumber
+#if 0   // Pure Lua backend: the backend lives in game.love, the panel is only a file bridge. DobbyHook would rewrite
+        // the __TEXT page containing lua_pushnumber (mprotect denied with errno=13, yet Dobby still returns 0),
+        // and the next pushnumber call by the game raises SIGBUS with the log stopping at step4, so this whole block is not compiled.
+    // Resolve the Lua symbols and hook lua_pushnumber
     g_luaL_loadbuffer = (luaL_loadbuffer_t)resolve_sym("_luaL_loadbuffer");
     g_lua_pcall = (lua_pcall_t)resolve_sym("_lua_pcall");
     g_lua_gettop = (lua_gettop_t)resolve_sym("_lua_gettop");
@@ -2966,17 +2966,17 @@ static void *delayed_init_thread(void *arg) {
     void *pushnumber = resolve_sym("_lua_pushnumber");
     STEP("step3 push=%p lb=%p pcall=%p", pushnumber, g_luaL_loadbuffer, g_lua_pcall);
     if (pushnumber && g_luaL_loadbuffer && g_lua_pcall && g_lua_gettop && g_lua_settop && g_lua_toboolean) {
-        // ① 比对 prologue，确认地址正确
+        // (1) Compare the prologue to confirm the address is correct
         static const uint8_t kPushPrologue[16] = {
             0x08,0x14,0x40,0xf9, 0x00,0x01,0x00,0xfd,
             0x08,0x14,0x40,0xf9, 0x00,0x01,0x40,0xfd };
         int prologue_match = (memcmp(pushnumber, kPushPrologue, 16) == 0);
-        // ② 试写 __TEXT：mprotect 告诉我们进程到底有没有写权限
+        // (2) Try writing __TEXT: mprotect tells us whether the process has write permission at all
         uintptr_t pg = (uintptr_t)pushnumber & ~(uintptr_t)0x3FFF;
         errno = 0;
         int mr = mprotect((void*)pg, 0x4000, PROT_READ|PROT_WRITE|PROT_EXEC);
         int merrno = errno;
-        // ③ arm64e：Dobby 内部自己处理写保护（pthread_jit_write_protect_np 在 iOS 上不可用）
+        // (3) arm64e: Dobby handles write protection internally (pthread_jit_write_protect_np is not available on iOS)
         int r = DobbyHook(pushnumber, (void*)hook_pushnumber, (void**)&g_origPushNumber);
         sys_icache_invalidate(pushnumber, 32);
         g_hookReady = (r == 0);
@@ -2988,10 +2988,10 @@ static void *delayed_init_thread(void *arg) {
         NSLog(@"[SBTrainer] symbol resolve failed: push=%p loadbuffer=%p", pushnumber, g_luaL_loadbuffer);
     }
 #endif
-    g_hookReady = YES;   // 纯 Lua 后端：后端在 game.love 里，面板只做文件桥
+    g_hookReady = YES;   // Pure Lua backend: the backend lives in game.love, the panel is only a file bridge
     if (dbg) { fflush(dbg); }
-    // 建面板（主队列，UIKit 已就绪）。dbg 保持打开直到这里也写完，
-    // 否则崩在 setup_ui 里就什么线索都没有（文件只剩 0 字节）。
+    // Build the panel (main queue, UIKit is ready). Keep dbg open until this part has been logged too,
+    // otherwise a crash inside setup_ui leaves no trace at all (just a 0-byte file).
     dispatch_async(dispatch_get_main_queue(), ^{
         if (dbg) { fprintf(dbg, "step5 setup_ui begin\n"); fflush(dbg); }
         @try {
@@ -3009,9 +3009,9 @@ static void *delayed_init_thread(void *arg) {
     return NULL;
 }
 
-// ---- 外部链接兜底：容器/沙盒里 -[UIApplication openURL:] 会同步返回 NO（实测
-//      love.system.openURL 返回 false，浏览器不弹）。失败时改用应用内 Safari 打开，
-//      保证「点一下能看到页面」。
+// ---- External link fallback: inside the container/sandbox, -[UIApplication openURL:] synchronously returns NO (in tests
+//      love.system.openURL returned false and no browser opened). On failure, open the page in an in-app Safari view instead,
+//      so that a tap always shows the page.
 static void sb_log(const char *fmt, ...) {
     static NSString *path = nil;
     static dispatch_once_t once;
@@ -3105,12 +3105,12 @@ static void sb_install_openurl_fallback(void) {
 
 __attribute__((constructor))
 static void trainer_init(void) {
-    // constructor 里只起延迟线程，不做任何实际工作。
-    // dyld 时期 _dyld_get_image_header 拿不到符号表、Foundation/UIKit 未就绪，
-    // 所有事都等 3 秒后在线程里做。
+    // The constructor only starts the delayed thread and does no actual work.
+    // At dyld time _dyld_get_image_header has no symbol table and Foundation/UIKit are not ready,
+    // so everything waits 3 seconds and runs on the thread.
     pthread_t th;
     pthread_create(&th, NULL, delayed_init_thread, NULL);
     pthread_detach(th);
-    // 主队列起来后装 openURL 兜底（早于用户点击即可）。
+    // Install the openURL fallback once the main queue is up (just needs to happen before the user taps).
     dispatch_async(dispatch_get_main_queue(), ^{ sb_install_openurl_fallback(); });
 }
