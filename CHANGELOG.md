@@ -1,155 +1,156 @@
-# 更新日志
+# Changelog
 
-## v1.4.5（2026-11-28）—— 基于 PC v1.0.4
-- 修复：设置页语言下拉框展开时，点语言选项会误触「导出存档 / 恢复存档 / 重置存档」
-- 修复：语言下拉框展开期间，面板不再拦截点击，交由游戏本体处理下拉框点选
-- 修复：导出文件名改为 `SlotBound-时间戳.sbsave`，不再显示为 `sb_export`
-- 修复：导出/恢复提示框改用包内中文字体、字号 38，中文不再显示为方框
-- 修复：导出/恢复完成的提示框字太小，改为大字号并加描边
-- 新增：设置页「导出存档 / 恢复存档」改为**游戏本体原生系统文件面板**——导出可自选「存储到文件」位置，恢复可自选存档文件
-- 新增：面板期间自动隐藏悬浮按钮，导出/恢复的临时文件与状态回传走 App Documents 目录
-- 修复：导出/恢复不再依赖注入插件，删掉动态库后功能照常
+## v1.4.5 (2026-11-28) – based on PC v1.0.4
 
-- 新增：**左键单击钉住士兵**，等价 PC 左键点选钉住；点按延一帧生效（触屏同帧按下+抬起，需等下一帧重新命中）
-- 新增：拖拽移动士兵后**不再钉住**，且松手后不再自动弹出详情面板，直到下一次触摸
-- 长按判定 0.5s → **0.38s**（长按右键约 0.47s 触发）
-- 刻印「吸收」按钮：长按后补发左键，等价 PC 按住左键连吸；命中判定增加弹窗开启守卫（`_absorbAllRect` 关闭后不清空，防误触发）
-- 吸收模式下点按钉住恢复正常（去掉误加的 absorbMode 提前返回）
-- `main.lua` 头部、README、CHANGELOG 标注「交互层定位：基本还原电脑鼠标交互」
-- 修复：设置页「导出存档 / 恢复存档」弹层缩在屏幕右上角一小块（presenter 误取 44×44 悬浮按钮窗口，`windowLevel=Alert+1`）——改从 SDL 主窗口 present，导出直进「存储到文件」；弹层期间自动隐藏悬浮按钮
-- 修复：设置页滚不到底（`settingsScrollMax` 每帧重算把滚动量夹回），改用状态表读时补偿两行高度
+- Fixed: tapping an option in the open language dropdown on the settings page also triggered "Export save / Restore save / Reset save"
+- Fixed: the panel no longer intercepts taps while the language dropdown is open; the game handles the selection itself
+- Fixed: exported files are now named `SlotBound-<timestamp>.sbsave` instead of `sb_export`
+- Fixed: export/restore messages now use the bundled Chinese font at size 38, so Chinese text no longer appears as boxes
+- Fixed: the text of the export/restore completion message was too small; it is now larger and outlined
+- Added: "Export save / Restore save" on the settings page now opens the **native system file panel from the game itself**. You can choose where to save an export and which file to restore
+- Added: the floating button is hidden while the file panel is open; temporary files and status results for export/restore go through the app's Documents folder
+- Fixed: export/restore no longer depends on the injected plugin and still works after the dylib is removed
 
-## v1.4.4（2026-11-26）—— 基于 PC v1.0.4
+- Added: **tap a soldier to pin it**, the same as a left click on PC. The tap takes effect one frame later, because touch press and release arrive in the same frame and the target must be detected again
+- Added: a soldier is **no longer pinned** after being dragged, and the details panel no longer opens on release until the next touch
+- Long-press threshold reduced from 0.5 s to **0.38 s** (a long press triggers the right click after about 0.47 s)
+- Imprint "Absorb" button: a long press now also sends a left click, the same as holding the left button on PC to keep absorbing. Hit detection now also checks that the popup is open (`_absorbAllRect` is not cleared on close), which prevents accidental triggers
+- Tapping to pin works again in absorb mode (removed an incorrect early return for absorbMode)
+- Added the note "Purpose of the interaction layer: reproduce PC mouse interaction as closely as possible" to the `main.lua` header, README and CHANGELOG
+- Fixed: the "Export save / Restore save" sheet was squeezed into a small area in the top-right corner of the screen, because the 44×44 floating button window (`windowLevel=Alert+1`) was used as presenter. It is now presented from the SDL main window, export goes straight to "Save to Files", and the floating button is hidden while the sheet is open
+- Fixed: the settings page could not be scrolled to the bottom, because `settingsScrollMax` was recalculated every frame and clamped the scroll position. The height of two rows is now added when the state table is read
 
-- 游戏本体升级到 PC v1.0.4：57 个 src 模块 + 13 个语言包 + real_main.luac 全部替换
-- 移除改动包内附带的第三方 SlotboundOddsMod v1.3.1（作者 TokioKaze）：src/game/luck.lua 由 92,949 B 还原为官方原始 13,760 B，概率逻辑回到官方实现，启动横幅消失
-- 新增 CrownRevenant 存档字段；语言包新增 1 条（unit.name.타이탄）、改写 21 条印记描述
-- 手势层补丁（upgrade.lua 的 pinchZoom / dragPan / setPadPan）随新版保留
-- game.love 2079 条目 / 2072 个 src 文件，校验清单 2073 条全部通过
+## v1.4.4 (2026-11-26) – based on PC v1.0.4
 
-## v1.4.3（2026-11-26）—— 基于 PC v1.0.3
+- Updated the game to PC v1.0.4: replaced 57 src modules, 13 language packs and real_main.luac
+- Removed the third-party SlotboundOddsMod v1.3.1 (by TokioKaze) that came with the update package: src/game/luck.lua is back to the official 13,760 B version (was 92,949 B), the odds logic is the official one again, and the startup banner is gone
+- Added the CrownRevenant save field; language packs: 1 new entry (unit.name.타이탄) and 21 rewritten imprint descriptions
+- Kept the gesture layer patch (pinchZoom / dragPan / setPadPan in upgrade.lua) in the new version
+- game.love contains 2079 entries / 2072 src files; all 2073 manifest entries pass verification
 
-- 修复部分界面长按右键不生效的问题
-- 开局前 SLOT 界面长按核心槽改为直接切换核心，进入对局后长按道具/士兵恢复正常
+## v1.4.3 (2026-11-26) – based on PC v1.0.3
 
-## v1.4.2（2026-11-25）—— 基于 PC v1.0.3
+- Fixed long press (right click) not working on some screens
+- Long-pressing a core slot on the SLOT screen before a run now switches the core directly; during a run, long-pressing items/soldiers works normally again
 
-- 修复了长按吸收问题：保持长按，稍微滑动一下即可吸收
-- 添加存档保存到本地功能（导出 .sbsave，可从文件恢复）
-- 优化了面板前后端同步
+## v1.4.2 (2026-11-25) – based on PC v1.0.3
 
-## v1.4.1（2026-11-24）—— 基于 PC v1.0.3
+- Fixed long press to absorb: keep holding and slide slightly to absorb
+- Added saving to local storage (exports a .sbsave file that can be restored later)
+- Improved synchronization between the panel and its backend
 
-- 修复长按士兵不出详细
-- 修复石头/核心列表长按不能重掷
-- 修复战斗详细/结算明细列表拖不动
+## v1.4.1 (2026-11-24) – based on PC v1.0.3
 
-## v1.4.0（2026-11-23）—— 基于 PC v1.0.3
+- Fixed long-pressing a soldier not showing its details
+- Fixed long press not rerolling in the stone/core list
+- Fixed the battle details and results lists not being draggable
 
-- 游戏文件跟随上游更新为 PC v1.0.3：暂停界面新增放弃按钮、任务重随等
-- 升级树手势（捏合缩放、拖动平移）跟随新版游戏文件重新适配
+## v1.4.0 (2026-11-23) – based on PC v1.0.3
+
+- Updated the game files to PC v1.0.3: give up button on the pause screen, quest reroll and more
+- Adapted the upgrade tree gestures (pinch to zoom, drag to pan) to the new game files
 
 
-移植版版本号与官方 PC 版的对照见 README。每个版本默认包含之前所有版本的改动。
+See the README for how port versions map to official PC versions. Each version includes all changes from earlier versions.
 
-## v1.3.5（2026-11-23）—— 基于 PC v1.0.2
+## v1.3.5 (2026-11-23) – based on PC v1.0.2
 
-- 修复了一个严重的 bug：主菜单按 ESC 返回键或 L/R 切换键时手指一动就闪退
+- Fixed a serious bug: the game crashed if the finger moved while pressing the ESC button or the L/R toggle in the main menu
 
-## v1.3.4（2026-11-23）—— 基于 PC v1.0.2
+## v1.3.4 (2026-11-23) – based on PC v1.0.2
 
-- 强制游戏横屏启动：Info.plist 只保留横屏方向，修竖屏启动游戏被挤到屏幕一侧的问题
-- 主菜单 Discord 按钮改为本项目仓库：点击跳转 https://github.com/Yakult00/Slotbound-iOS，按钮文字改为 Yakult00
-- 列表滑动改为拖动方向：手指上划，列表跟着手指向下走
+- The game now always starts in landscape: Info.plist only lists landscape orientations, which fixes the game being squeezed to one side when started in portrait
+- The Discord button in the main menu now links to this project's repository, https://github.com/Yakult00/Slotbound-iOS, and is labeled Yakult00
+- Changed the list scroll direction: when the finger swipes up, the list moves down
 
-## v1.3.3（2026-11-23）—— 基于 PC v1.0.2
+## v1.3.3 (2026-11-23) – based on PC v1.0.2
 
-- 外挂面板·资源页：新增「升级宝石」独立一行（大号数字 + `+100/+1000/设9999/设99999` + 锁定）
-- 外挂面板·资源页：新增「一键解锁全部关卡（含无尽）」，写满 6 关 × 3 难度通关记录，重进游戏后生效
-- 外挂面板·老虎机页：新增核心滚轮 + 「添加选中核心」/「一键全部添加」，并显示已拥有核心数（n/48）
-- 核心滚轮显示中文名（从 chinese.json 的 `core.name.<key>` 抽出的固定 48 条，不跟游戏语言走）
-- 后端：新增 `core_add` / `core_add_all` 指令与 `[cores]` 目录段，状态回传增加 `cores` / `coresTotal`
-- 后端：启动时不再重放上一次遗留的一次性指令（修掉「存档被刷回全通关」）
-- 去除游戏内置光标
-- 优化了一些已知 bug，新增未知 bug
+- Trainer panel, resources page: added a separate "Upgrade gems" section (large number, `+100/+1000/Set 9999/Set 99999` and lock)
+- Trainer panel, resources page: added "Unlock all stages (incl. Endless)", which marks all 6 stages × 3 difficulties as cleared; takes effect after restarting the game
+- Trainer panel, slot machine page: added a core picker with "Add selected core" and "Add all cores", and a counter for owned cores (n/48)
+- The core picker shows Chinese names (a fixed list of 48 taken from `core.name.<key>` in chinese.json, independent of the game language)
+- Backend: added the `core_add` / `core_add_all` commands and a `[cores]` catalog section; the status now includes `cores` / `coresTotal`
+- Backend: one-shot commands left over from the previous run are no longer replayed at startup (fixes saves being reset to "all stages cleared")
+- Removed the game's built-in cursor
+- Fixed some known bugs and added some unknown ones
 
-## v1.3.2（2026-11-22）—— 基于 PC v1.0.2
+## v1.3.2 (2026-11-22) – based on PC v1.0.2
 
-- 修复了一些 bug，新增了未知 bug
+- Fixed some bugs and added some unknown ones
 
-## v1.3.1（2026-11-22）—— 基于 PC v1.0.2
+## v1.3.1 (2026-11-22) – based on PC v1.0.2
 
-触屏交互全面重做（手势层 v2）：
+Touch controls completely reworked (gesture layer v2):
 
-- 拖兵：按住拖动跟随，不跳变、不误触
-- 长按士兵/道具：发右键 + 悬停看详情/使用
-- 单击：立即确认
-- 升级树 / 选专职 / 商店购买：第一下悬停、再点确认（两段式）
-- 升级树左上角返回键：单击直接退出
-- 升级树：双指缩放，同时可拖动平移
-- 列表：拖动滚动
+- Dragging soldiers: hold and drag, without jumps or accidental triggers
+- Long press on soldiers/items: sends a right click and hovers to show details or use the item
+- Tap: confirms immediately
+- Upgrade tree / specialization / shop purchases: the first tap hovers, the second confirms
+- Back button in the top-left corner of the upgrade tree: a single tap exits
+- Upgrade tree: pinch to zoom and drag to pan at the same time
+- Lists: drag to scroll
 
-## v1.3.0（2026-11-21）—— 基于 PC v1.0.2
+## v1.3.0 (2026-11-21) – based on PC v1.0.2
 
-- 优化游戏性能
-- ESC 按钮和右键模式按钮改大了一些
-- 附带游戏辅助面板 dylib：`SlotboundTrainer.dylib`（越狱设备用）、`SlotboundTrainer-NoJIT.dylib`（无 JIT 环境用，不含内存改写）
+- Improved game performance
+- Made the ESC button and the right-click mode button larger
+- Added the trainer panel dylibs: `SlotboundTrainer.dylib` (for jailbroken devices) and `SlotboundTrainer-NoJIT.dylib` (for environments without JIT, no memory patching)
 
-## v1.2.0（2026-11-20）—— 基于 PC v1.0.2
+## v1.2.0 (2026-11-20) – based on PC v1.0.2
 
-游戏内容从 PC v1.0.0 升级到 v1.0.2（2076 个文件）。以下为官方 v1.0.1（11 月 17 日）与 v1.0.2（11 月 19 日）的更新内容，同步自 Steam 官方发布日志。
+Updated the game content from PC v1.0.0 to v1.0.2 (2076 files). The official changes in v1.0.1 (November 17) and v1.0.2 (November 19) are listed below, taken from the official Steam release notes.
 
-### v1.0.2（2026-11-19）
+### v1.0.2 (2026-11-19)
 
-性能
-- 提升了无尽模式战斗的帧率，特别是在 x3 速度下
-- 修复了队伍中有 Dominion、Angel of Ruin 或 Lance Master 时战斗变卡的问题
-- 减少了无尽模式中新宿主、精英或 Boss 首次出现，以及部分印记和技能首次使用时的短暂卡顿
+Performance
+- Improved the frame rate of Endless mode battles, especially at x3 speed
+- Fixed battles slowing down with Dominion, Angel of Ruin or Lance Master in the team
+- Reduced short stutters in Endless mode when a new host, elite or boss first appears and when some imprints and skills are first used
 
-改动
-- 从无尽模式第 151 波起，Poison 印记的伤害不再增长（战役模式和 150 波之前不变）
-- 断线重连后完成的战役通关现在会计入通关时间排行榜（回档的对局不计入）
-- 设置中新增「显示快捷键」，开启后屏幕上的按钮会显示对应的键盘快捷键
-- Anchored Stance 特质不再出现在 Valkyrie、Black Guard、Spear Adept、Executioner 或 Lance Master 身上（已有该特质的单位保留）
+Changes
+- Poison imprint damage no longer increases from wave 151 onward in Endless mode (campaign mode and waves up to 150 are unchanged)
+- Campaign clears completed after a reconnect now count for the clear time leaderboard (rolled-back runs do not)
+- Added "Show shortcuts" to the settings, which displays the keyboard shortcut on each on-screen button
+- The Anchored Stance trait no longer appears on Valkyrie, Black Guard, Spear Adept, Executioner or Lance Master (units that already have it keep it)
 
-Bug 修复
-- 拥有 Anchored Stance 特质的单位在瞄准无法攻击到的敌人时会站着不动不攻击
-- Tunnel（道具）：单位会在敌人完全进入场地前回到下去的位置
-- Chrono 印记的技能描述修正
+Bug fixes
+- Fixed units with the Anchored Stance trait standing still without attacking when targeting an enemy they could not reach
+- Tunnel (item): fixed units returning to where they went down before enemies had fully entered the field
+- Corrected the skill description of the Chrono imprint
 
-### v1.0.1（2026-11-17）
+### v1.0.1 (2026-11-17)
 
-- 修复了部分单位技能不触发的问题
-- 修复了无尽模式结算界面显示异常
-- 优化了加载速度
+- Fixed some unit skills not triggering
+- Fixed display errors on the Endless mode results screen
+- Improved loading speed
 
-## v1.1.5（2026-11-20）—— 基于 PC v1.0.0
+## v1.1.5 (2026-11-20) – based on PC v1.0.0
 
-- 修复 v1.1.4 黑屏无法启动：仓库里的 13 个游戏文件（语言包、字体）被 git 改了换行符，游戏校验失败直接退出；已恢复原样并加了 .gitattributes 防止再被改
-- 包含 v1.1.4 的左上角 ESC 返回按钮和右上角 L/R 切换右键按钮
+- Fixed the black screen at startup in v1.1.4: git had changed the line endings of 13 game files (language packs, fonts), so the game failed its integrity check and quit. The files are restored, and a .gitattributes file prevents this from happening again
+- Includes the ESC back button (top left) and the L/R right-click toggle (top right) from v1.1.4
 
-## v1.1.4（2026-11-20）—— 基于 PC v1.0.0
+## v1.1.4 (2026-11-20) – based on PC v1.0.0
 
-- 新增：左上角 ESC 返回按钮，点一下相当于按键盘 Esc（返回上一级 / 关闭菜单）
-- 右上角仍是切换右键模式按钮（L 左键 / R 右键）
+- Added: ESC back button in the top-left corner, the same as pressing Esc on a keyboard (go back / close menu)
+- The right-click mode toggle stays in the top-right corner (L = left click, R = right click)
 
-## v1.1.3（2026-11-20）—— 基于 PC v1.0.0
+## v1.1.3 (2026-11-20) – based on PC v1.0.0
 
-- 新增：右上角切换右键模式按钮（L 左键深色 / R 右键橙色），点道具即右键
+- Added: right-click mode toggle in the top-right corner (L = left click, dark; R = right click, orange). In R mode, tapping an item sends a right click
 
-## v1.1.2（2026-11-20）—— 基于 PC v1.0.0
+## v1.1.2 (2026-11-20) – based on PC v1.0.0
 
-- 左键改为松手才触发，修复点按误触
+- The left click is now triggered on release, which fixes accidental taps
 
-## v1.1.1（2026-11-20）—— 基于 PC v1.0.0
+## v1.1.1 (2026-11-20) – based on PC v1.0.0
 
-- 修复双指点按后指针乱跳、误开道具详情的问题
+- Fixed the pointer jumping and item details opening by accident after a two-finger tap
 
-## v1.1（2026-11-20）—— 基于 PC v1.0.0
+## v1.1 (2026-11-20) – based on PC v1.0.0
 
-- 新增：双指点按 = 右键（第一根手指的位置）
+- Added: two-finger tap = right click (at the position of the first finger)
 
-## v1.0（2026-11-20）—— 基于 PC v1.0.0
+## v1.0 (2026-11-20) – based on PC v1.0.0
 
-- 第一版 iOS 移植版：LÖVE 11.5 编译，未签名 IPA，LiveContainer 安装即玩
-- 垫片：纯 Lua ffi 绕过 Windows 原生运气/保底、pcall 包住 jit.on/off、触屏适配
+- First iOS port: built with LÖVE 11.5, unsigned IPA, playable after installing with LiveContainer
+- Shim: pure Lua ffi replaces the native Windows luck/pity system, pcall wraps jit.on/off, touch support

@@ -1,26 +1,26 @@
--- sb_trainer_v2.lua — SlotBound iOS 修改器后端（注入版，GGGLHHH 功能集）
+-- sb_trainer_v2.lua — SlotBound iOS trainer backend (injected build, GGGLHHH feature set)
 --
--- 由 dylib 在运行时注入（经 lua_pushnumber hook + luaL_loadbuffer），
--- 不改游戏文件。注入前是原版游戏，注入后才有辅助面板。
+-- Injected at runtime by the dylib (via the lua_pushnumber hook + luaL_loadbuffer);
+-- game files are not modified. Without injection the game is stock; the trainer panel only exists after injection.
 --
--- 文件协议（dylib 原生面板写文件，后端轮询）：
---   dylib → 游戏：save 目录 cheats_ui.lua（金币/旋转/水晶/大奖/命令，带递增 seq）
---   游戏 → dylib：save 目录 cheats_status.lua（实时金币/旋转/水晶/选中单位/技能）
---   游戏 → dylib：save 目录 cheats_catalog.txt（词条/刻印/物品/觉醒目录）
+-- File protocol (the dylib's native panel writes files, the backend polls them):
+--   dylib → game: cheats_ui.lua in the save directory (gold/spins/essence/jackpot/commands, with an increasing seq)
+--   game → dylib: cheats_status.lua in the save directory (live gold/spins/essence/selected unit/skill)
+--   game → dylib: cheats_catalog.txt in the save directory (option/imprint/item/awakening catalog)
 --
--- 功能（GGGLHHH/slotbound-trainer）：
---   资源：金币 / 旋转次数（spinsLeft）/ 水晶，显示、改值、加、锁定。
---   老虎机：大奖模式，9 格同一兵种（W/A/S/M/H/D/J/random）。
---   单位：星级、吸收 LV、基础属性（生命/攻击/攻速/射程）、
---         主动技能冷却（最短 0.1 秒）、被动技能触发条件
---         （charges 普攻几次触发 / chance 触发概率 / internalCooldown 内置冷却），
---         词条（32）、觉醒（12 候选）、刻印（33，等级 1-5，槽数可改）、物品（63）。
---   注意：棱彩概率没有做（GGGLHHH 也没做：波次、基地血量、棱彩概率）。
+-- Features (GGGLHHH/slotbound-trainer):
+--   Resources: gold / spins (spinsLeft) / essence: show, set, add, lock.
+--   Slot machine: jackpot mode, all 9 cells show the same unit type (W/A/S/M/H/D/J/random).
+--   Units: star rank, absorb LV, base stats (HP/attack/attack speed/range),
+--         active skill cooldown (0.1 s minimum), passive skill trigger conditions
+--         (charges = basic attacks per trigger / chance = trigger chance / internalCooldown = internal cooldown),
+--         options (32), awakenings (12 candidates), imprints (33, level 1-5, slot count adjustable), items (63).
+--   Note: prism chance is not implemented (GGGLHHH does not have it either: waves, base HP, prism chance).
 --
--- 与另一个 AI 的 sb_cheats.lua 的关键区别：
---   1) 自己包住 love.update，每帧调用 tick，不需要改 main.lua。
---   2) 等级/掉率相关全部删掉（不做棱彩概率）。
---   3) 新增旋转次数、主动技能冷却、被动技能触发条件、物品删除、觉醒目录。
+-- Key differences from the other AI's sb_cheats.lua:
+--   1) Wraps love.update itself and calls tick every frame, so main.lua needs no changes.
+--   2) Everything related to levels/drop rates is removed (no prism chance).
+--   3) Adds spins, active skill cooldown, passive skill trigger conditions, item removal and the awakening catalog.
 
 local M = {}
 
@@ -43,7 +43,7 @@ local status_t = 0
 local catalog_t = 0
 
 ----------------------------------------------------------------
--- 性能：GC 平滑 + 探针（不动帧率上限、不动 vsync）
+-- Performance: GC smoothing + probe (does not touch the frame rate cap or vsync)
 ----------------------------------------------------------------
 local last_mtime = -1
 local catalog_dirty = true
@@ -52,9 +52,9 @@ local catalog_written = false
 local alive_t = 0
 local alive_now = false
 
--- GC：只调「更早开始收、每次多收一点」，不加每帧 step，不动帧率上限。
--- pause 200→150：堆没翻倍就开始收，单次停顿更小。
--- stepmul 200→400：每次增量多干一点，减少一次性 full GC 的概率。
+-- GC: only "start collecting earlier, collect a bit more each time"; no per-frame step, frame rate cap untouched.
+-- pause 200→150: start collecting before the heap has doubled, so each pause is shorter.
+-- stepmul 200→400: do a bit more work per increment, making a one-off full GC less likely.
 local gc_tuned = false
 local function tune_gc()
   if gc_tuned then return end
@@ -63,7 +63,7 @@ local function tune_gc()
   pcall(collectgarbage, "setstepmul", 400)
 end
 
--- 面板活着吗：dylib 打开面板时每 2 秒写一次 cheats_alive.txt
+-- Is the panel alive: while the panel is open, the dylib writes cheats_alive.txt every 2 seconds
 local function panel_alive(now)
   local ok, info = pcall(love.filesystem.getInfo, "cheats_alive.txt")
   if not ok or not info then return false end
@@ -73,10 +73,10 @@ local function panel_alive(now)
 end
 
 ----------------------------------------------------------------
--- 配置读取（dylib → 游戏）
+-- Config reading (dylib → game)
 ----------------------------------------------------------------
 local function load_cfg()
-  -- 先用 getInfo 比 mtime：没变就完全不读文件（省掉每秒 2 次读盘）
+  -- Compare mtime via getInfo first: if unchanged, skip reading the file entirely (saves 2 disk reads per second)
   local iok, info = pcall(love.filesystem.getInfo, "cheats_ui.lua")
   if not iok then return end
   local mt = (info and info.modtime) or 0
@@ -94,7 +94,7 @@ local function load_cfg()
 end
 
 ----------------------------------------------------------------
--- 资源
+-- Resources
 ----------------------------------------------------------------
 local function set_jungsu(v)
   rawset(_G, "jungsu", v)
@@ -105,7 +105,7 @@ local function set_jungsu(v)
   end)
 end
 
--- 升级宝石（originite）：主菜单模块持有，setOriginiteAmount 直接设值
+-- Upgrade gems (originite): owned by the main menu module, setOriginiteAmount sets the value directly
 local function get_originite()
   local ok, mm = pcall(require, "src.ui.mainmenu")
   if ok and type(mm) == "table" and type(mm.getOriginiteAmount) == "function" then
@@ -126,7 +126,7 @@ local function set_originite(v)
 end
 
 ----------------------------------------------------------------
--- 选中单位解析（GGGLHHH luaops.h kResolveUnit 移植）
+-- Selected unit resolution (ported from GGGLHHH luaops.h kResolveUnit)
 ----------------------------------------------------------------
 local function resolve_unit()
   local t = rawget(_G, "tooltip")
@@ -142,7 +142,7 @@ local function resolve_unit()
 end
 
 ----------------------------------------------------------------
--- 命令实现
+-- Command implementations
 ----------------------------------------------------------------
 local function cmd_add_option(id)
   local u = resolve_unit()
@@ -233,7 +233,7 @@ local function cmd_set_absorb_lv(lv)
   local f = rawget(_G, "__slotSetAwakeningLevel")
   if type(f) == "function" then
     pcall(f, u, lv)
-    -- 游戏内这个函数会把值夹到 100；超过 100 时直接写字段
+    -- The in-game function clamps the value to 100; above 100, write the field directly
     if tonumber(u.absorbLV) ~= lv then u.absorbLV = lv end
   else
     u.absorbLV = lv
@@ -241,7 +241,7 @@ local function cmd_set_absorb_lv(lv)
   return "ok:" .. tostring(u.absorbLV)
 end
 
--- 吸收 LV 加法（面板的 +1 / +100 按钮）
+-- Absorb LV increment (the panel's +1 / +100 buttons)
 local function cmd_absorb_add(n)
   local u = resolve_unit()
   if not u then return "none" end
@@ -304,14 +304,14 @@ local function cmd_set_stat(key, value, is_mul)
   return "ok"
 end
 
--- 面板加的物品：游戏 restorePurchasedItems() 会按存档重建，把面板临时加的直接清掉。
--- 这里记住这些物品，每次重建后再补回去；同时落盘 trainer_items.txt，重启也保留。
+-- Items added by the panel: the game's restorePurchasedItems() rebuilds from the save and wipes the panel's temporary additions.
+-- Remember those items here and re-add them after every rebuild; also persist them to trainer_items.txt so they survive restarts.
 local injected_items = {}
 local injected_guard = nil
 local injected_base = nil
 local injected_busy = false
 local injected_loaded = false
--- 「一键清除所有核心」后持续压制：游戏会用存档/准备界面把 loadout 重新灌回来
+-- Keep suppressing after "Remove all cores": the game refills the loadout from the save/preparation screen
 local cores_wiped = false
 
 local function dlog(msg)
@@ -374,7 +374,7 @@ local function injected_apply()
   injected_busy = false
 end
 
--- 廉价检查：面板加的物品是否已经全在 _itemPurchased 里且等级一致
+-- Cheap check: are all panel-added items already in _itemPurchased with matching levels
 local function injected_need()
   local ui = rawget(_G, "ui")
   if type(ui) ~= "table" or type(ui._itemPurchased) ~= "table" then return true end
@@ -442,7 +442,7 @@ local function cmd_remove_item(id)
   for i, o in ipairs(list) do
     if tostring(o.id) == tostring(id) then
       table.remove(list, i)
-      -- 背包和面板键是两条并行的列表，一起删（GGGLHHH items.cpp Remove）
+      -- The backpack and the panel keys are two parallel lists, delete from both (GGGLHHH items.cpp Remove)
       if type(ui._itemPurchasedKeys) == "table" and ui._itemPurchasedKeys[i] then
         table.remove(ui._itemPurchasedKeys, i)
       end
@@ -459,7 +459,7 @@ local function cmd_replace_item(id, level)
   return cmd_add_item(id, level)
 end
 
--- 商店页：全部物品一次性加入背包 / 清空背包
+-- Shop page: add all items to the backpack at once / clear the backpack
 local function cmd_items_all(level)
   local ok, m = pcall(require, "src.game.item")
   if not ok or type(m) ~= "table" or type(m.getAll) ~= "function" then return "noitem" end
@@ -529,13 +529,13 @@ local function cmd_replace_awakening(id, slot)
 end
 
 ----------------------------------------------------------------
--- 技能 hook（GGGLHHH luaops.h kCdHookLua 移植）
---   1) 主动技能冷却：包全局 __slotGetSkillCooldownMul，在游戏原倍率上
---      再乘单位的 __sbSkillCdMul（存在阵容单位表上，跟存档一起保存）。
---   2) 被动技能参数：包 awakening.runtime，单位有覆盖表 __sbSkillRt 时
---      返回「原参数 + 覆盖」的副本（原表是同技能单位共用的，不能改）。
---      副本按（单位，原表，覆盖表）缓存；改设置时整张换新覆盖表，缓存失效。
---   两个 hook 都是「已包过就跳过」，修改器不开时没人包 = 原版。
+-- Skill hooks (ported from GGGLHHH luaops.h kCdHookLua)
+--   1) Active skill cooldown: wraps the global __slotGetSkillCooldownMul and multiplies the game's own
+--      multiplier by the unit's __sbSkillCdMul (stored on the roster unit table, saved with the save file).
+--   2) Passive skill parameters: wraps awakening.runtime; if the unit has an override table __sbSkillRt,
+--      returns a copy of "original parameters + overrides" (the original table is shared by units with the same skill and must not be modified).
+--      Copies are cached by (unit, original table, override table); changing a setting swaps in a new override table, invalidating the cache.
+--   Both hooks "skip if already wrapped"; with the trainer off nobody wraps them = stock game.
 ----------------------------------------------------------------
 local function install_skill_hooks()
   if not rawget(_G, "__sbUnitField") then
@@ -543,7 +543,7 @@ local function install_skill_hooks()
       if type(x) ~= "table" then return nil end
       local v = rawget(x, key)
       if v ~= nil then return v end
-      -- 传进来的是战场单位：靠阵容单位的 allyRef 反查
+      -- The argument is a battlefield unit: look it up via the roster unit's allyRef
       local bf = rawget(_G, "battlefield")
       for _, r in ipairs(bf and bf.rosterUnits or {}) do
         if r.allyRef == x then return r[key] end
@@ -590,10 +590,10 @@ local function install_skill_hooks()
   end
 end
 
--- 技能信息（GGGLHHH unitlevel.cpp kSkillInfoLua 移植）：
---   主动："active|名字|基础秒|总倍率|游戏原倍率|是否自定义"
---   被动："passive|名字|key:原值:现值;..."
---   无技能："none"
+-- Skill info (ported from GGGLHHH unitlevel.cpp kSkillInfoLua):
+--   Active:   "active|name|base seconds|total multiplier|game's own multiplier|customized?"
+--   Passive:  "passive|name|key:original:current;..."
+--   No skill: "none"
 local function skill_info_string()
   local u = resolve_unit()
   if not u then return nil end
@@ -602,7 +602,7 @@ local function skill_info_string()
     local ok2, list = pcall(S.getSkillsForUnit, u)
     if not ok2 or type(list) ~= "table" or #list == 0 then return "none" end
     local Lang = require("src.data.language")
-    local loc = Lang[rawget(_G, "currentGameLang") or "zh"] or Lang.zh or {}
+    local loc = Lang[rawget(_G, "currentGameLang") or "en"] or Lang.en or {}
     local function nm(d)
       return (loc["skill.name." .. tostring(d.id)] or tostring(d.name or d.id)):gsub("[|=\n]", "/")
     end
@@ -631,9 +631,9 @@ local function skill_info_string()
   return info
 end
 
--- 主动技能冷却改成 seconds 秒（最短 0.1 秒；seconds < 0 = 恢复原版）。
--- GGGLHHH unitlevel.cpp SetSkillCooldown 移植：
--- 按「想要的秒数 ÷ (基础 × 游戏原倍率)」算出 __sbSkillCdMul 存在单位上。
+-- Set the active skill cooldown to `seconds` (0.1 s minimum; seconds < 0 = restore original).
+-- Ported from GGGLHHH unitlevel.cpp SetSkillCooldown:
+-- computes __sbSkillCdMul as "desired seconds ÷ (base × game's own multiplier)" and stores it on the unit.
 local function cmd_set_skill_cd(seconds)
   local u = resolve_unit()
   if not u then return "none" end
@@ -660,7 +660,7 @@ local function cmd_set_skill_cd(seconds)
     local m = s / (base * nat)
     if math.abs(m - 1) < 0.0005 then u.__sbSkillCdMul = nil else u.__sbSkillCdMul = m end
   end
-  -- 战斗中：让游戏按新倍率重算战场单位的 skill.cd，剩余冷却不超过新冷却
+  -- In battle: have the game recompute the battlefield unit's skill.cd with the new multiplier; remaining cooldown never exceeds the new cooldown
   local a = live_ally(u)
   if a and type(a.skill) == "table" then
     local apply = rawget(_G, "__slotApplySkillCooldownOption")
@@ -671,9 +671,9 @@ local function cmd_set_skill_cd(seconds)
   return "ok"
 end
 
--- 被动技能触发条件（GGGLHHH unitlevel.cpp SetSkillParam 移植）：
--- 整张换新覆盖表（awakening.runtime 包装按覆盖表身份缓存副本，换表 = 缓存失效）。
--- field = "charges" / "chance" / "internalCooldown"；value = nil 时恢复原版。
+-- Passive skill trigger conditions (ported from GGGLHHH unitlevel.cpp SetSkillParam):
+-- swaps in a whole new override table (the awakening.runtime wrapper caches copies by override table identity, so swapping = cache invalidation).
+-- field = "charges" / "chance" / "internalCooldown"; value = nil restores the original.
 local function cmd_set_passive(field, value)
   local u = resolve_unit()
   if not u then return "none" end
@@ -687,64 +687,64 @@ local function cmd_set_passive(field, value)
 end
 
 ----------------------------------------------------------------
--- 核心添加（老虎机）
+-- Adding cores (slot machine)
 ----------------------------------------------------------------
--- 中文名：从游戏 chinese.json 的 core.name.<key> 抽出（48 条，固定表，不依赖运行时语言）
-local CORE_ZH = {
-  ["01"] = "扭曲之铃",
-  ["02"] = "双重账本",
-  ["03"] = "双生樱桃",
-  ["04"] = "禁用印章",
-  ["05"] = "钱袋",
-  ["06"] = "幸运钉",
+-- English names: taken from core.name.<key> in the game's english.json (48 entries, fixed table, independent of the runtime language)
+local CORE_EN = {
+  ["01"] = "Twisted Bell",
+  ["02"] = "Double Ledger",
+  ["03"] = "Twin Cherries",
+  ["04"] = "Ban Stamp",
+  ["05"] = "Coin Sack",
+  ["06"] = "Lucky Nail",
   ["07"] = "X2",
-  ["08"] = "回声之镜",
-  ["09"] = "贪心之尾",
-  ["10"] = "佣兵契约书",
-  ["11"] = "养分叶",
-  ["12"] = "旧王冠",
-  ["13"] = "小丑种子",
-  ["14"] = "残破音符",
-  ["15"] = "血脉封印",
-  ["16"] = "倒转时钟",
-  ["17"] = "复制菇",
-  ["18"] = "回声灯笼",
-  ["19"] = "黑色音符",
-  ["20"] = "共鸣铁砧",
-  ["21"] = "交错尖牙",
-  ["22"] = "万能牌",
-  ["23"] = "黄金拉杆",
-  ["24"] = "魔法神灯",
-  ["25"] = "捣蛋鬼的魔方",
-  ["26"] = "命运之锤",
-  ["27"] = "女巫火炬",
-  ["28"] = "贪婪圣杯",
-  ["29"] = "小丑的微笑",
-  ["30"] = "四叶草",
-  ["31"] = "金牙",
-  ["32"] = "回声之壳",
-  ["33"] = "共鸣镜",
-  ["34"] = "备用电池",
-  ["35"] = "反动轴",
-  ["36"] = "逆转轴",
-  ["37"] = "循环之铃",
-  ["38"] = "贪婪之珠",
-  ["39"] = "小丑蜡烛",
-  ["40"] = "黄金纹章",
-  ["41"] = "火辣辣椒",
-  ["42"] = "预知手镜",
-  ["43"] = "爆破矿车",
-  ["44"] = "上升羽毛",
-  ["45"] = "孢子蘑菇",
-  ["46"] = "纵火犯的打火机",
-  ["47"] = "火药桶",
-  ["48"] = "爆爆莓",
+  ["08"] = "Echo Mirror",
+  ["09"] = "Greedy Tail",
+  ["10"] = "Merc Contract",
+  ["11"] = "Nutrient Leaf",
+  ["12"] = "Old Crown",
+  ["13"] = "Joker Seed",
+  ["14"] = "Torn Note",
+  ["15"] = "Bloodline Seal",
+  ["16"] = "Rewind Clock",
+  ["17"] = "Copycap",
+  ["18"] = "Echo Lantern",
+  ["19"] = "Black Note",
+  ["20"] = "Resonant Anvil",
+  ["21"] = "Crooked Fang",
+  ["22"] = "Wildcard",
+  ["23"] = "Golden Lever",
+  ["24"] = "Magic Lamp",
+  ["25"] = "Trickster's Cube",
+  ["26"] = "Hammer of Fate",
+  ["27"] = "Witch's Torch",
+  ["28"] = "Chalice of Greed",
+  ["29"] = "Joker's Grin",
+  ["30"] = "Four-Leaf Clover",
+  ["31"] = "Gold Tooth",
+  ["32"] = "Echo Shell",
+  ["33"] = "Resonoscope",
+  ["34"] = "Spare Battery",
+  ["35"] = "Rebound Axis",
+  ["36"] = "Reverse Axis",
+  ["37"] = "Cycle Bell",
+  ["38"] = "Greedy Pearl",
+  ["39"] = "Jester's Candle",
+  ["40"] = "Golden Crest",
+  ["41"] = "Hot Chili",
+  ["42"] = "Oracle's Mirror",
+  ["43"] = "Blast Cart",
+  ["44"] = "Updraft Feather",
+  ["45"] = "Spore Shroom",
+  ["46"] = "Arsonist's Lighter",
+  ["47"] = "Powder Keg",
+  ["48"] = "Burstberry",
 }
 
--- 核心是"本局拥有"的运行时列表（cores.getActive()），不是永久解锁：
---   getById(id) -> 定义表；select(def, wave) 把核心塞进当前 run；isOwned(def) 查重。
--- 真机实测：循环 select 后 getActive() 从 0 变成 48，老虎机里立即可用。
--- duration=0 的核心 expiryWave=inf，传 1 即可；有 duration 的按当前波数算。
+-- Cores are a runtime list of what is "owned this run" (cores.getActive()), not a permanent unlock:
+--   getById(id) -> definition table; select(def, wave) puts the core into the current run; isOwned(def) checks for duplicates.
+-- Verified on a real device: after calling select in a loop, getActive() goes from 0 to 48 and the cores work in the slot machine immediately.
+-- Cores with duration=0 have expiryWave=inf, so passing 1 is fine; cores with a duration are computed from the current wave.
 local function current_wave()
   local w = 1
   pcall(function()
@@ -781,7 +781,7 @@ local function cmd_core_add_all()
   return "ok:" .. tostring(n)
 end
 
--- 一键清除所有核心：逐个 remove 当前已激活的核心
+-- Remove all cores: remove the currently active cores one by one
 local function cores_remove_all()
   local ok, cores = pcall(require, "src.game.cores")
   if not ok or type(cores) ~= "table" or type(cores.getActive) ~= "function" then return -1 end
@@ -800,7 +800,7 @@ local function cmd_cores_clear()
   if type(cores.getActive) ~= "function" then return "no_api" end
   local removed = cores_remove_all()
   if removed < 0 then return "no_module" end
-  cores_wiped = true   -- 之后 2Hz 持续压制，直到「添加核心」或「一键恢复」
+  cores_wiped = true   -- keep suppressing at 2 Hz from here on, until "Add core" or "Restore"
   if removed == 0 and type(cores.reset) == "function" then
     pcall(cores.reset)
     return "reset"
@@ -819,7 +819,7 @@ local function core_count()
 end
 
 ----------------------------------------------------------------
--- 目录写回
+-- Catalog write-back
 ----------------------------------------------------------------
 local function clean(s)
   return (tostring(s or ""):gsub("[\t\n\r]", " "))
@@ -830,7 +830,7 @@ local function write_catalog()
   local ok_c, C = pcall(require, "src.data.constants")
   local ok_i, I = pcall(require, "src.game.item")
   local Lang = require("src.data.language")
-  local loc = Lang[rawget(_G, "currentGameLang") or "zh"] or Lang.zh or {}
+  local loc = Lang[rawget(_G, "currentGameLang") or "en"] or Lang.en or {}
   local lines = {}
   if ok_ro and RO.catalog then
     lines[#lines + 1] = "[options]"
@@ -852,7 +852,7 @@ local function write_catalog()
       lines[#lines + 1] = id .. "\t" .. clean(loc["item.name." .. id] or d.name or id) .. "\t" .. tostring(math.max(1, math.floor(tonumber(d.maxLevel) or 1)))
     end
   end
-  -- 核心目录：老虎机页的滚轮用（id / 名字 / 稀有度）
+  -- Core catalog: used by the picker on the slot machine page (id / name / rarity)
   pcall(function()
     local cores = require("src.game.cores")
     if type(cores.getIds) ~= "function" then return end
@@ -860,7 +860,7 @@ local function write_catalog()
     for _, id in ipairs(cores.getIds() or {}) do
       local d = cores.getById(id)
       if type(d) == "table" then
-        local nm = CORE_ZH[tostring(id)] or loc["core.name." .. tostring(d.key or "")] or d.name or d.key or tostring(id)
+        local nm = CORE_EN[tostring(id)] or loc["core.name." .. tostring(d.key or "")] or d.name or d.key or tostring(id)
         local owned = 0
         if type(cores.isOwned) == "function" then
           local okOwn, o = pcall(cores.isOwned, d)
@@ -870,8 +870,8 @@ local function write_catalog()
       end
     end
   end)
-  -- 觉醒目录是按选中单位的职业来的（GGGLHHH awakening.cpp）：
-  -- 本职业候选池 A.pool(u) + 已选的，名字按觉醒版本取本地化。
+  -- The awakening catalog depends on the selected unit's class (GGGLHHH awakening.cpp):
+  -- the class's candidate pool A.pool(u) + those already selected; names are localized by awakening version.
   pcall(function()
     local u = resolve_unit()
     if not u then return end
@@ -900,10 +900,10 @@ local function write_catalog()
 end
 
 ----------------------------------------------------------------
--- 状态写回
+-- Status write-back
 ----------------------------------------------------------------
 local status_extra = nil
-local patch_sig, patch_err = nil, nil   -- 补丁状态（write_status 会读，必须前置）
+local patch_sig, patch_err = nil, nil   -- patch status (read by write_status, so it must be declared before it)
 local function write_status(extra)
   if type(extra) == "table" then status_extra = extra end
   local coins = rawget(_G, "coins")
@@ -933,8 +933,8 @@ local function write_status(extra)
   local u = resolve_unit()
   if u then
     lines[#lines + 1] = "  imprint_slots = " .. tostring(tonumber(u.maxImprintSlots) or 0) .. ","
-    -- 选中单位信息每秒都写，面板才能实时刷新（原来只有 cmd_unit_info 时才写，
-    -- 所以在游戏里换单位面板一直"没反应"）
+    -- Write the selected unit's info every second so the panel can refresh live (it used to be written only by cmd_unit_info,
+    -- so the panel "did not react" when switching units in the game)
     local E = {}
     pcall(function() E = require("src.data.constants").evolution or {} end)
     local maxR = (E.maxRankByGrade and u.grade and E.maxRankByGrade[u.grade]) or 3
@@ -952,7 +952,7 @@ local function write_status(extra)
       lines[#lines + 1] = "  " .. k .. " = " .. tostring(v) .. ","
     end
   end
-  -- 生效状态回写（ap_*）：面板读这些键对齐 UI，修「面板显示 != 后端实际」
+  -- Write back the effective state (ap_*): the panel reads these keys to align its UI, fixing "panel display != actual backend state"
   local function apb(v)
     if v == true then return 1 end
     if type(v) == "number" then return v ~= 0 and 1 or 0 end
@@ -1005,7 +1005,7 @@ local function cmd_unit_info()
 end
 
 ----------------------------------------------------------------
--- 抽奖页 / 开关页（14 项）/ 存档页
+-- Draw page / switches page (14 entries) / save page
 ----------------------------------------------------------------
 local function CN() return package.loaded["src.data.constants"] end
 local function CO() return package.loaded["src.game.cores"] end
@@ -1021,12 +1021,12 @@ local LUCK_MUL = {
   { normal = 0.5, advanced = 3, rare = 10, legendary = 35, prism = 120 },
 }
 local prob_snap, spin_snap, spin_cost_orig = nil, nil, nil
-local spin_cost_nat = nil   -- 关着的时候观察到的真实价格（防止把 0 当成原价快照)
-local reroll_orig, freespin_orig = nil, nil   -- 关闭开关时要还原的原始次数
+local spin_cost_nat = nil   -- real price observed while the switch is off (avoids snapshotting 0 as the original price)
+local reroll_orig, freespin_orig = nil, nil   -- original counts to restore when the switch is turned off
 local wrap_mode, joker_applied, jester_on = nil, 0, false
 local last_wave, last_spins_in_wave = nil, nil
 
--- 符号权重：游戏有两份表，只改一份会被另一份覆盖
+-- Symbol weights: the game has two tables; if only one is changed, the other overwrites it
 local function sym_tables()
   local t = {}
   local c = CN()
@@ -1103,7 +1103,7 @@ local function grade_weights(lock, tier)
     for i, g in ipairs(GRADE_ORDER) do w[g] = (i == lock) and 1 or 0 end
     return w, "lock"
   end
-  if tier == 3 then                       -- 均衡：五项等概率
+  if tier == 3 then                       -- Balanced: all five equally likely
     for _, g in ipairs(GRADE_ORDER) do w[g] = 0.2 end
     return w, "even"
   end
@@ -1144,7 +1144,7 @@ local function apply_grade_lock(lock, tier)
   return mode
 end
 
--- 每波抽奖次数
+-- Spins per wave
 local function spin_econ()
   local c = CN()
   return c and c.economy and c.economy.spins or nil
@@ -1169,7 +1169,7 @@ local function apply_spin_wave(n)
     e.freePerWave = n - paid
   end
   if n <= 0 then return 0 end
-  -- 换波时把剩余次数抬到目标值（游戏换波只给默认次数）
+  -- On wave change, raise the remaining spins to the target (the game only grants the default count)
   local bf = rawget(_G, "battlefield")
   local w = (type(bf) == "table" and tonumber(bf.waveId)) or 0
   local si = tonumber(rawget(_G, "spinsInWave")) or 0
@@ -1182,12 +1182,12 @@ local function apply_spin_wave(n)
   return 1
 end
 
--- 小丑核心（bit 1/2/4/8 → 13 种子 / 22 百搭 / 4 黑签 / 29 丑的微笑）
+-- Joker cores (bit 1/2/4/8 → 13 Joker Seed / 22 Wildcard / 4 Ban Stamp / 29 Joker's Grin)
 local JOKER_DEFS = {
-  { bit = 1, id = "13", name = "小丑种子" },
-  { bit = 2, id = "22", name = "百搭小丑" },
-  { bit = 4, id = "4",  name = "黑签" },
-  { bit = 8, id = "29", name = "丑的微笑" },
+  { bit = 1, id = "13", name = "Joker Seed" },
+  { bit = 2, id = "22", name = "Wildcard" },
+  { bit = 4, id = "4",  name = "Ban Stamp" },
+  { bit = 8, id = "29", name = "Joker's Grin" },
 }
 
 local function joker_def(id)
@@ -1233,7 +1233,7 @@ local function apply_joker(bits)
   return bits
 end
 
--- 直接把战场单位换成小丑（记原值，关掉能还原）
+-- Turn battlefield units directly into Jesters (original values are remembered and restored when turned off)
 local JESTER_KEY = "Jester"
 local JESTER_STATS = { hp = 90, atk = 32, distance = 20, aspd = 1.4 }
 
@@ -1274,7 +1274,7 @@ local function apply_jester(on)
   return n
 end
 
--- 升级加成：包 src/ui/upgrade 的取值函数（比直接改数值耐久，换关不丢）
+-- Upgrade bonuses: wrap the getter functions of src/ui/upgrade (more durable than editing values, survives stage changes)
 local WRAP_ORIG = {}
 local function wrap_set(name, fn)
   local up = UP()
@@ -1329,7 +1329,7 @@ local function apply_upgrade_wraps(start_bonus, speed, unit_cap, item_cap, shop_
   wrap_set("getQuestRerollEnabled", shop_free and function(...) return true end or nil)
 end
 
--- 开关页 14 项：能锁的每帧补（抗结算扣减），能包的走 wraps
+-- Switches page, 14 entries: lockable ones are refilled every frame (to resist settlement deductions), wrappable ones go through wraps
 local function apply_locks()
   if cfg.coins_lock == 1 then
     local t = num(cfg.coins_value); if t <= 0 then t = 9999999 end
@@ -1339,9 +1339,9 @@ local function apply_locks()
   if cfg.free_spin == 1 then
     local sc = rawget(_G, "spinCost")
     if type(sc) == "number" then
-      if sc > 0 then spin_cost_nat = sc end                 -- 只认真实价格
+      if sc > 0 then spin_cost_nat = sc end                 -- only trust a real price
       if type(spin_cost_orig) ~= "number" or spin_cost_orig <= 0 then
-        spin_cost_orig = spin_cost_nat                      -- 快照为 0 就不采信，用观察值
+        spin_cost_orig = spin_cost_nat                      -- never trust a snapshot of 0, use the observed value
       end
       if sc ~= 0 then rawset(_G, "spinCost", 0) end
     end
@@ -1350,12 +1350,12 @@ local function apply_locks()
     if type(sc) == "number" and sc > 0 then spin_cost_nat = sc end
     local want = spin_cost_orig
     if type(want) ~= "number" or want <= 0 then want = spin_cost_nat end
-    if type(want) ~= "number" or want <= 0 then           -- 兜底：上次实付 + 步进
+    if type(want) ~= "number" or want <= 0 then           -- fallback: last amount paid + step
       local last = tonumber(rawget(_G, "lastPaidSpinCost")) or 0
       local step = tonumber(rawget(_G, "spinCostStep")) or 0
       if last > 0 then want = last + step end
     end
-    -- 只在价格掉到 0（被 free 顶住）时写回；游戏自己算出的正常价不覆盖
+    -- Only write back when the price drops to 0 (held there by free); never overwrite a normal price computed by the game
     if (type(want) == "number" and want > 0) and (type(sc) ~= "number" or sc <= 0) then
       rawset(_G, "spinCost", want)
     end
@@ -1365,11 +1365,11 @@ local function apply_locks()
   if cfg.reroll_lock == 1 then
     local v = rawget(_G, "coreFreeRerollsRemaining")
     if type(v) == "number" then
-      if reroll_orig == nil then reroll_orig = v end       -- 记下开之前的次数
+      if reroll_orig == nil then reroll_orig = v end       -- remember the count from before it was turned on
       if v < 99 then rawset(_G, "coreFreeRerollsRemaining", 99) end
     end
-    -- 光把次数顶上去不够：核心选择界面还要 _usesUpgradeFreeReroll=true 才走免费分支，
-    -- 否则照样扣精粹、精粹不够就直接拒绝点击（表现为「不生效」）
+    -- Raising the count alone is not enough: the core selection screen only takes the free branch if _usesUpgradeFreeReroll=true,
+    -- otherwise it still deducts essence and simply rejects the tap when there is not enough (looks like "it has no effect")
     local u = rawget(_G, "ui")
     local cs = (type(u) == "table") and u._coreSelect or nil
     if type(cs) == "table" then
@@ -1377,7 +1377,7 @@ local function apply_locks()
       cs.rerollCost = 0
       cs._rerollDenyT = nil
     end
-  elseif reroll_orig ~= nil then                            -- 关掉：还原，不然一直显示 99 次
+  elseif reroll_orig ~= nil then                            -- turned off: restore, otherwise it keeps showing 99
     rawset(_G, "coreFreeRerollsRemaining", reroll_orig)
     local u = rawget(_G, "ui")
     local cs = (type(u) == "table") and u._coreSelect or nil
@@ -1390,10 +1390,10 @@ local function apply_locks()
   if cfg.freespin_lock == 1 then
     local v = rawget(_G, "freeSpinCredits")
     if type(v) == "number" then
-      if freespin_orig == nil then freespin_orig = v end    -- 记下开之前的免费券
+      if freespin_orig == nil then freespin_orig = v end    -- remember the free spin credits from before it was turned on
       if v < 99 then rawset(_G, "freeSpinCredits", 99) end
     end
-  elseif freespin_orig ~= nil then                          -- 关掉：还原免费券
+  elseif freespin_orig ~= nil then                          -- turned off: restore the free spin credits
     rawset(_G, "freeSpinCredits", freespin_orig)
     freespin_orig = nil
   end
@@ -1413,7 +1413,7 @@ local function apply_locks()
   end
 end
 
--- 抽奖页里需要按配置切换的部分（2Hz 足够，不必每帧）
+-- Parts of the draw page that switch with the config (2 Hz is enough, no need for every frame)
 local function apply_draw_page()
   apply_symbol_lock(cfg.sym_lock)
   if cfg.grade_lock ~= nil or cfg.luck_tier ~= nil then
@@ -1436,7 +1436,7 @@ local function apply_draw_page()
 end
 
 ----------------------------------------------------------------
--- 存档页
+-- Save page
 ----------------------------------------------------------------
 local SAVE_FILES = { "save.dat", "save_fallback.dat" }
 
@@ -1486,13 +1486,13 @@ local function cmd_reset_all()
   pcall(apply_upgrade_wraps, false, 0, 0, 0, false)
   wrap_mode = nil
   cores_wiped = false
-  -- 面板加过的物品也一并撤掉（含落盘记录）
+  -- Also revoke items added by the panel (including the persisted record)
   injected_items = {}
   pcall(injected_save)
   local slot = rawget(_G, "slot")
   if type(slot) == "table" then slot.forceWinOnce = false end
   if spin_cost_orig then rawset(_G, "spinCost", spin_cost_orig); spin_cost_orig = nil end
-  -- 大奖状态也要清：之前只清了一半，重启后 scfg 还留着上一次的符号
+  -- The jackpot state must be cleared too: only half of it used to be cleared, so scfg still held the previous symbol after a restart
   cfg.jackpot = false
   cfg.lock_coins, cfg.lock_spins = false, false
   cfg.lock_jungsu, cfg.lock_originite = false, false
@@ -1501,12 +1501,12 @@ local function cmd_reset_all()
   cfg.originite_add, cfg.core_add, cfg.core_add_all = 0, 0, 0
   local scfg = rawget(_G, "__sbSlotCfg")
   if type(scfg) == "table" then scfg.jackpot, scfg.symbol, scfg.hits = false, nil, 0 end
-  last_content = nil   -- 让下一帧重新读一遍面板文件，避免旧值残留
+  last_content = nil   -- make the next frame re-read the panel file so no stale values remain
   return "ok"
 end
 
 ----------------------------------------------------------------
--- 命令分发
+-- Command dispatch
 ----------------------------------------------------------------
 local commands = {
   add_option = function() return cmd_add_option(cfg.arg) end,
@@ -1556,10 +1556,10 @@ local function run_command()
 end
 
 ----------------------------------------------------------------
--- 一次性字段
+-- One-shot fields
 ----------------------------------------------------------------
 local function apply_once()
-  -- 面板加的物品要顶住游戏的 restorePurchasedItems()：先载盘，再挂钩子，再补一次
+  -- Items added by the panel must survive the game's restorePurchasedItems(): load from disk, install the hook, then re-add once
   if not injected_loaded then
     injected_loaded = true
     pcall(injected_load)
@@ -1568,8 +1568,8 @@ local function apply_once()
   if next(injected_items) ~= nil then pcall(injected_apply) end
   if type(cfg.seq) ~= "number" then cfg.seq = 0 end
   if cfg.seq == applied_seq then return end
-  -- 首次读取时，磁盘上的旧配置是上一次运行留下的：一次性动作（run_lua/cmd/加核心/大奖）
-  -- 必须丢弃，否则每次启动都会把“一键解锁”这类操作重放一遍
+  -- On the first read, the config on disk is left over from the previous run: one-shot actions (run_lua/cmd/add core/jackpot)
+  -- must be discarded, otherwise actions such as "unlock all" would be replayed on every launch
   if applied_seq == -1 then
     cfg.run_lua, cfg.cmd, cfg.arg, cfg.arg2 = nil, nil, nil, nil
     cfg.core_add, cfg.core_add_all, cfg.jackpot = 0, 0, false
@@ -1628,7 +1628,7 @@ local function apply_continuous()
 end
 
 ----------------------------------------------------------------
--- 老虎机大奖
+-- Slot machine jackpot
 ----------------------------------------------------------------
 local function install_jackpot()
   local s = rawget(_G, "slot")
@@ -1663,7 +1663,7 @@ local function install_jackpot()
 end
 
 ----------------------------------------------------------------
--- 每帧入口 + 自己包 love.update（注入版，不改 main.lua）
+-- Per-frame entry point + wrapping love.update ourselves (injected build, main.lua unchanged)
 ----------------------------------------------------------------
 local function diag_count(t)
   if type(t) ~= "table" then return -1 end
@@ -1672,7 +1672,7 @@ local function diag_count(t)
   return n
 end
 
--- 崩溃诊断：内存 + 实体数 + 当前生效的作弊项，5s 一行，超过 256KB 只留最后 200 行
+-- Crash diagnostics: memory + entity count + active cheats, one line every 5 s; above 256 KB only the last 200 lines are kept
 local function diag_line()
   local bf = rawget(_G, "battlefield")
   local ui = rawget(_G, "ui")
@@ -1708,8 +1708,8 @@ local function diag_line()
 end
 
 ----------------------------------------------------------------
--- 外部补丁：存档目录 trainer_patch.lua（面板下发）
--- 目的：后端逻辑改动不用再动 game.love，换面板写这个文件即可
+-- External patch: trainer_patch.lua in the save directory (delivered by the panel)
+-- Purpose: backend logic changes no longer require touching game.love, the panel just writes this file
 ----------------------------------------------------------------
 local tick_hooks = {}
 
@@ -1752,13 +1752,13 @@ function M.tick(dt)
   if poll_t >= 0.5 then
     poll_t = 0
     load_cfg()
-    -- 这两个原来每帧都调（内部才短路）；降到 2Hz，省每帧的表查找
+    -- These two used to be called every frame (short-circuiting internally); reduced to 2 Hz to save per-frame table lookups
     install_skill_hooks()
     install_jackpot()
     apply_draw_page()
-    -- 面板加的物品每 0.5s 检查一次：游戏重建 _itemPurchased 后立刻补回
+    -- Check panel-added items every 0.5 s: re-add them as soon as the game rebuilds _itemPurchased
     if next(injected_items) ~= nil and injected_need() then pcall(injected_apply) end
-    -- 「一键清除所有核心」之后持续压制，游戏重新灌 loadout 也会被清掉
+    -- Keep suppressing after "Remove all cores", so cores are cleared again when the game refills the loadout
     if cores_wiped then
       local r = cores_remove_all()
       if r and r > 0 then dlog("core wipe again " .. r) end
@@ -1776,7 +1776,7 @@ function M.tick(dt)
   end
   local alive = alive_now
 
-  -- 目录：只有"需要写"且（面板在 / 还没写过）才序列化那 128 条
+  -- Catalog: only serialize the 128 entries if a write is needed and (the panel is open / it was never written)
   catalog_t = catalog_t + (dt or 0)
   if catalog_dirty and (alive or not catalog_written) then
     catalog_dirty = false
@@ -1784,23 +1784,23 @@ function M.tick(dt)
     catalog_t = 0
     pcall(write_catalog)
   elseif catalog_t >= 30 then
-    -- 30 秒兜底：面板可能是后打开的
+    -- 30-second fallback: the panel may have been opened later
     catalog_t = 0
     if alive then catalog_dirty = true end
   end
 
-  -- 外部补丁（有变化才重载）+ 补丁注册的每帧钩子
+  -- External patch (reloaded only when changed) + per-frame hooks registered by the patch
   pcall(run_patch)
   for i = 1, #tick_hooks do pcall(tick_hooks[i], dt) end
 
-  -- 诊断：每 5s 记一行内存/实体数，崩溃后能看出是内存涨还是某一帧炸的
+  -- Diagnostics: log memory/entity count every 5 s, so after a crash you can tell a memory leak from a single bad frame
   diag_t = diag_t + (dt or 0)
   if diag_t >= 5.0 then
     diag_t = 0
     pcall(diag_line)
   end
 
-  -- 状态：面板开着 1Hz，关着降到 0.125Hz（没人看就别写盘）
+  -- Status: 1 Hz while the panel is open, 0.125 Hz while closed (no disk writes when nobody is looking)
   status_t = status_t + (dt or 0)
   if status_t >= (alive and 1.0 or 8.0) then
     status_t = 0
@@ -1809,8 +1809,8 @@ function M.tick(dt)
 
 end
 
--- 包住 love.update：先跑游戏自己的 update，再跑 tick。
--- 只包一次（__sbUpdateWrapped 标记），避免重复包。
+-- Wrap love.update: run the game's own update first, then tick.
+-- Wrap only once (__sbUpdateWrapped flag) to avoid double wrapping.
 if not rawget(_G, "__sbUpdateWrapped") then
   local orig_update = love.update
   if type(orig_update) == "function" then
@@ -1822,7 +1822,7 @@ if not rawget(_G, "__sbUpdateWrapped") then
   end
 end
 
--- 首次加载就写一份目录和状态，让面板立刻有数据。
+-- Write the catalog and status once on first load so the panel has data right away.
 pcall(write_catalog)
 pcall(write_status)
 

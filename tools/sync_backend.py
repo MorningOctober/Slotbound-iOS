@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""同步训练器后端三份拷贝，消除手动同步漂移。
+"""Sync the three copies of the trainer backend so that they cannot drift apart.
 
-唯一事实来源：trainer_backend.lua（随 game.love 打包进游戏）。
-同步目标：
-  1. assistant/dylib/sb_trainer_v2.lua —— 与来源逐字节相同。
-  2. assistant/dylib/trainer_lua.h —— C 头文件，内嵌来源的字节数组
-     （Lua 内容 + 2 个 \\x00 终止符），kTrainerLuaLen 为 Lua 长度（不含终止符）。
+Single source of truth: trainer_backend.lua (packed into the game with game.love).
+Targets:
+  1. assistant/dylib/sb_trainer_v2.lua: byte-for-byte copy of the source.
+  2. assistant/dylib/trainer_lua.h: C header with the source embedded as a byte array
+     (Lua content + 2 \\x00 terminators); kTrainerLuaLen is the Lua length without terminators.
 
-用法：
-    python3 tools/sync_backend.py            # 同步（改写目标文件）
-    python3 tools/sync_backend.py --check    # 只校验，不改写；不一致退出 1
+Usage:
+    python3 tools/sync_backend.py            # sync (rewrites the target files)
+    python3 tools/sync_backend.py --check    # check only, no changes; exits with 1 on mismatch
 
-CI 里跑 --check，不一致直接 fail；本地改了后端逻辑后跑一次（不带参数）
-同步，再提交。
+CI runs --check and fails on any mismatch. After changing the backend locally, run the script
+once without arguments, then commit.
 """
 import hashlib
 import os
@@ -27,7 +27,7 @@ def repo_root():
 
 
 def generate_header(lua_bytes):
-    """按现有 trainer_lua.h 的精确格式生成 C 头文件内容。"""
+    """Generate the C header in the exact format of the existing trainer_lua.h."""
     body = lua_bytes + b"\x00\x00"
     lines = [HEADER_COMMENT, "static const unsigned char kTrainerLua[] = {"]
     for i in range(0, len(body) - 1, 24):

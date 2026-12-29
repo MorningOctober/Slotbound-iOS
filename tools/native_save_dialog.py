@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""把原生存档面板（UIDocumentPicker）注入 LÖVE 的 src/common/ios.mm。
+"""Inject the native save panel (UIDocumentPicker) into LÖVE's src/common/ios.mm.
 
-思路：love.system.openURL 在 iOS 上最终调到 love::ios::openURL，
-URL 不出应用、不用注册 scheme。因此在这里拦 slotbound://export 与
-slotbound://import，直接用 UIKit 弹系统文件面板，不需要 dylib 注入。
+On iOS, love.system.openURL ends up in love::ios::openURL. The URL never leaves the app
+and no scheme has to be registered. This script therefore intercepts slotbound://export and
+slotbound://import there and opens the system file panel with UIKit, without dylib injection.
 
-用法： python3 tools/native_save_dialog.py <love-11.5-ios-source 目录>
+Usage: python3 tools/native_save_dialog.py <love-11.5-ios-source directory>
 """
 
 import io
@@ -13,9 +13,9 @@ import os
 import sys
 
 OBJC_BLOCK = r"""
-// ===== SlotBound: 原生存档面板（不依赖注入插件） =====
-// 说明：只在本文件内实现，不改 Info.plist、不注册 URL scheme；
-// 由 love::ios::openURL 就地拦截 slotbound://，URL 从未离开进程。
+// ===== SlotBound: native save panel (does not depend on the injected plugin) =====
+// Implemented entirely in this file: no Info.plist changes, no URL scheme registration.
+// love::ios::openURL intercepts slotbound:// directly, so the URL never leaves the process.
 static UIViewController *sb_presenter_vc(void)
 {
 	UIViewController *vc = nil;
@@ -45,7 +45,7 @@ static NSString *sb_docs_file(NSString *name)
 	return [docs stringByAppendingPathComponent:name];
 }
 
-// 导出文件名从 URL 查询串里取：slotbound://export?f=SlotBound-20261128-003000.sbsave
+// The export file name comes from the URL query: slotbound://export?f=SlotBound-20261128-003000.sbsave
 static NSString *sb_query_name(NSString *s)
 {
 	NSRange r = [s rangeOfString:@"?f="];
@@ -63,7 +63,7 @@ static NSString *sb_query_name(NSString *s)
 	return raw;
 }
 
-// 结果通过一个文本文件回传给 Lua（Lua 侧每帧轮询一次）
+// The result is passed back to Lua through a text file (polled by Lua once per frame)
 static void sb_state(NSString *text)
 {
 	[text writeToFile:sb_docs_file(@"sb_dialog_state.txt")
@@ -162,7 +162,7 @@ static bool sb_present_import(void)
 	SBSBDialog *d = [[SBSBDialog alloc] init];
 	d.mode = @"import";
 	g_sbDialog = d;
-	// 用老的 initWithDocumentTypes:inMode: 避免额外链接 UniformTypeIdentifiers
+	// Use the older initWithDocumentTypes:inMode: to avoid linking UniformTypeIdentifiers
 	UIDocumentPickerViewController *pk =
 		[[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.data"] inMode:UIDocumentPickerModeImport];
 	pk.delegate = d;
@@ -189,7 +189,7 @@ static bool sb_handle_url(const char *url)
 OPENURL_NEEDLE = "bool openURL(const std::string &url)\n{\n"
 OPENURL_INJECT = (
     OPENURL_NEEDLE
-    + "\t// SlotBound: 原生存档面板走这里，URL 不出进程\n"
+    + "\t// SlotBound: the native save panel is handled here, the URL never leaves the process\n"
     + "\tif (sb_handle_url(url.c_str()))\n"
     + "\t\treturn true;\n\n"
 )

@@ -1,8 +1,8 @@
 name: Build assistant panel dylib
 
 on:
-  # dylib 与 game.love 版本解耦：只在 trainer 面板相关代码改动时才重建，
-  # 不跟 game.love 的 tag 走。需要手动重建时用 workflow_dispatch（可指定面板版本号）。
+  # The dylib is versioned independently of game.love: rebuild it only when trainer panel code changes,
+  # not on game.love tags. Use workflow_dispatch to rebuild manually (a panel version can be specified).
   push:
     branches:
       - main
@@ -13,11 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '面板版本号（留空则自动用 panel-<短哈希>）'
+        description: 'Panel version (leave empty to use panel-<short hash>)'
         required: false
         default: ''
       publish:
-        description: '发布到 panel-latest release（默认 false：只出 artifact，测试阶段不发 release）'
+        description: 'Publish to the panel-latest release (default false: artifact only, no release during testing)'
         type: boolean
         required: false
         default: false
@@ -25,7 +25,7 @@ on:
 permissions:
   contents: write
 
-# dylib 一次只跑一个构建：快速连续 push 时取消旧的，保留最新。
+# Only one dylib build at a time: rapid pushes cancel the older run and keep the latest.
 concurrency:
   group: slotbound-assist
   cancel-in-progress: true
@@ -42,7 +42,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      # dylib 独立版本：手动指定优先，否则用 panel-<短哈希> 标记这次构建。
+      # Independent dylib version: use the manual input if given, otherwise mark the build as panel-<short hash>.
       - name: Derive version
         id: version
         env:
@@ -57,17 +57,17 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Version: $VERSION"
 
-      # 训练器后端三份拷贝必须同步：trainer_backend.lua（唯一事实来源）
-      # → assistant/dylib/sb_trainer_v2.lua → assistant/dylib/trainer_lua.h。
-      # 不一致直接 fail；本地改了后端逻辑后跑 python3 tools/sync_backend.py 再提交。
+      # The three copies of the trainer backend must match: trainer_backend.lua (single source of truth)
+      # → assistant/dylib/sb_trainer_v2.lua → assistant/dylib/trainer_lua.h.
+      # Any mismatch fails the build. After changing the backend, run python3 tools/sync_backend.py before committing.
       - name: Check trainer backend in sync
         run: python3 tools/sync_backend.py --check
 
-      # 纯 Lua 后端版：不含任何内存 hook（Dobby 那段被 SB_NO_HOOK 关掉），
-      # 面板只负责 UI + cheats_ui.lua / cheats_status.lua 文件桥。
-      # 用在 LiveContainer / 非 JIT 环境；需要 game.love 里带 trainer_backend.lua。
-      # 只产 NoJIT 一个 dylib：要 JIT 的 SlotboundTrainer.dylib 已停用
-      # （游戏包内置 trainer_backend.lua 后台，不再需要内存 hook 版）。
+      # Pure Lua backend build: contains no memory hooks (SB_NO_HOOK disables the Dobby part).
+      # The panel only provides the UI and the cheats_ui.lua / cheats_status.lua file bridge.
+      # For LiveContainer / non-JIT environments; requires trainer_backend.lua inside game.love.
+      # Only the NoJIT dylib is built: SlotboundTrainer.dylib, which needs JIT, has been discontinued
+      # (the game package includes trainer_backend.lua, so the memory hook build is no longer needed).
       - name: Build SlotboundTrainer-NoJIT.dylib
         run: |
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
@@ -92,16 +92,16 @@ jobs:
           path: |
             SlotboundTrainer-NoJIT.dylib
 
-      # 提取器自测：BSD awk 在 C locale 下处理中文会炸（v1.3.1 那次 tag 发布翻车的原因），
-      # 换成 Python 实现后在这里跑一遍固定用例，防止以后又被换回去。
+      # Extractor self-test: BSD awk fails on Chinese text in the C locale (this broke the v1.3.1 tag release).
+      # Run fixed test cases against the Python version so that nobody switches back to awk unnoticed.
       - name: Changelog extractor self-test
         run: python3 tools/changelog_notes.py --self-test
 
-  # 发布到固定 tag panel-latest：dylib 不跟 game.love 版本走，
-  # 始终从这个固定 release 下载最新 dylib（clobber 覆盖旧资产）。
+  # Publish to the fixed tag panel-latest: the dylib does not follow game.love versions,
+  # so the latest dylib is always available from this release (clobber overwrites the old asset).
   publish:
     name: Publish dylibs to release
-    # 测试期默认不发：push 只产出 artifact；要发 release 用手动触发并勾 publish
+    # Not published by default during testing: a push only creates an artifact. To publish, run manually with publish enabled
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     needs: build-dylib
     runs-on: macos-15
@@ -119,14 +119,14 @@ jobs:
         with:
           name: SlotboundTrainer-dylib
 
-      # 固定 tag，dylib 名字不带版本号，所属版本由 release notes 里的 VERSION 标明。
-      # 只发 NoJIT 一个：要 JIT 的 SlotboundTrainer.dylib 已停用。
+      # Fixed tag; the dylib name has no version number, VERSION in the release notes identifies the build.
+      # Only the NoJIT dylib is published: SlotboundTrainer.dylib, which needs JIT, has been discontinued.
       - name: Publish dylibs to release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          NOTES="Trainer panel dylib（版本 ${VERSION}）。dylib 与 game.love 版本解耦，仅在面板功能改动时重建。"
+          NOTES="Trainer panel dylib (version ${VERSION}). The dylib is versioned independently of game.love and only rebuilt when the panel changes."
           gh release create "panel-latest" --title "Trainer panel dylib" --notes "$NOTES" \
             SlotboundTrainer-NoJIT.dylib 2>/dev/null \
             || gh release upload "panel-latest" \

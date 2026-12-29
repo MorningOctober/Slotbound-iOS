@@ -1,10 +1,10 @@
-# 垫片层 + 受控修改 pin：
-#  main.lua / real_main.luac / trainer_backend.lua / @bootstrap（不在游戏 manifest）
-#  src/ui/upgrade.lua（手势层补丁）/ src/release_integrity.lua（校验绕过 noop）
-# 改动这些文件后，用 sha256sum 重新生成本文件再提交：
+# Pins for the shim layer and intentionally modified files:
+#  main.lua / real_main.luac / trainer_backend.lua / @bootstrap (not in the game manifest)
+#  src/ui/upgrade.lua (gesture layer patch) / src/release_integrity.lua (integrity check disabled)
+# After changing any of these files, update its hash with sha256sum before committing:
 4affae738f57994809bf3067e32ef9dc950f4dbd52565ec977c2de6c1391369c  main.lua
 af7d44e148fda47d121bb35515a5b5b20d69b818aa814bd0353dea36c3a6785f  real_main.luac
-140ffb6b2ed7c8de4b9f73861100c2e6f77edcdf2bb97b8f6060a19186b35ac5  trainer_backend.lua
+4331a4400e609525c05bb677912d208424b28d2727156f3dc12935d9fe01ce72  trainer_backend.lua
 8423ef0973f4518816783ee361f3299bde684224299556f37dfe8bd2e103a017  @bootstrap
 c8e7e333d65674c312bc87def4d198194264b33e402382fcb2b7349610e0f526  src/ui/upgrade.lua
 7619998f72a9cc51c657531cf62e119df8d5e4a73bbc79e7b52755faa38baf93  src/release_integrity.lua

@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
-"""从 CHANGELOG.md 提取某个版本的发布说明，给 release notes 用。
+"""Extract the notes for one version from CHANGELOG.md for use as release notes.
 
-用法:
+Usage:
     tools/changelog_notes.py <version> [changelog]
     tools/changelog_notes.py --fallback <version> [changelog]
     tools/changelog_notes.py --self-test
 
-    <version>    只写数字，如 1.3.1（内部拼成 "## v1.3.1"）
-    [changelog]  默认 CHANGELOG.md
-    --fallback   找不到对应章节时输出默认文案并以 0 退出；
-                 不加时找不到章节以 1 退出，方便调用方自行兜底
+    <version>    number only, e.g. 1.3.1 (expanded to "## v1.3.1")
+    [changelog]  defaults to CHANGELOG.md
+    --fallback   print a default text and exit with 0 if the section is not found;
+                 without it, exit with 1 so that the caller can handle it
 
-匹配规则:
-    - 标题行以 "## v<version>" 开头，且紧跟的字符不是数字或点
-      → "## v1.3.1（2026-11-21）—— 基于 PC v1.0.2" 命中
-      → "## v1.3.11" 不命中（避免 v1.3.1 误吃 v1.3.11）
-    - 到下一个 "## v<数字>" 标题为止（### 小标题保留）
-    - 首尾空行裁掉
+Matching rules:
+    - The heading starts with "## v<version>" and the next character is not a digit or a dot
+      → "## v1.3.1 (2026-11-21) – based on PC v1.0.2" matches
+      → "## v1.3.11" does not match (so v1.3.1 does not pick up v1.3.11)
+    - The section ends at the next "## v<digit>" heading (### subheadings are kept)
+    - Leading and trailing blank lines are removed
 
-为什么用 Python 而不是 awk:
-    macos runner 上是 BSD awk（onetrue awk），在 C/POSIX locale 下处理
-    CHANGELOG 里的中文会直接报
+Why Python instead of awk:
+    The macOS runner uses BSD awk (onetrue awk). In the C/POSIX locale, it fails
+    on the Chinese text that CHANGELOG used to contain:
         awk: towc: multibyte conversion failure
-    然后整个提取失败、静默退回兜底文案（v1.3.1 那次 tag 发布就是这么翻车的）。
-    Python 显式按 UTF-8 读，跟 locale 无关。
+    The extraction then failed and silently used the default text (this broke the v1.3.1 tag release).
+    Python reads the file explicitly as UTF-8, regardless of the locale.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ HEADING = "## v"
 
 
 def extract(text: str, version: str) -> str:
-    """返回该版本的正文；找不到返回空字符串。"""
+    """Return the body of the version section, or an empty string if it is not found."""
     prefix = f"{HEADING}{version}"
     out: list[str] = []
     collecting = False
@@ -44,12 +44,12 @@ def extract(text: str, version: str) -> str:
         if not collecting:
             if line.startswith(prefix):
                 rest = line[len(prefix):]
-                # 后面紧跟数字或点的不是同一个版本（v1.3.1 不该匹配 v1.3.11）
+                # A following digit or dot means a different version (v1.3.1 must not match v1.3.11)
                 if rest == "" or not (rest[0].isdigit() or rest[0] == "."):
                     collecting = True
             continue
 
-        # 下一个版本标题 -> 结束
+        # Next version heading -> stop
         if line.startswith(HEADING) and line[len(HEADING):len(HEADING) + 1].isdigit():
             break
         out.append(line)
@@ -64,32 +64,32 @@ def extract(text: str, version: str) -> str:
 
 def fallback_text(version: str) -> str:
     return (
-        f"SlotBound iOS 移植版 v{version}\n\n"
-        "用 LiveContainer 安装即可游玩。详情见 CHANGELOG.md。"
+        f"SlotBound iOS Port v{version}\n\n"
+        "Install with LiveContainer to play. See CHANGELOG.md for details."
     )
 
 
 def self_test() -> int:
-    sample = """## v1.3.1（2026-11-21）—— 基于 PC v1.0.2
+    sample = """## v1.3.1 (2026-11-21) – based on PC v1.0.2
 
-- 第一条
-- 第二条
+- First entry
+- Second entry: LÖVE 11.5
 
-## v1.3.0（2026-11-21）—— 基于 PC v1.0.2
+## v1.3.0 (2026-11-21) – based on PC v1.0.2
 
-- 旧版本内容
+- Old version entry
 
-## v1.3.11（未来）
+## v1.3.11 (future)
 
-- 不该被 1.3.1 吃掉
+- Must not be picked up by 1.3.1
 """
     cases = [
-        ("命中当前版本", extract(sample, "1.3.1"), "- 第一条\n- 第二条"),
-        ("不串到下一版本", extract(sample, "1.3.1").count("旧版本内容"), 0),
-        ("前缀近亲不误吃", extract(sample, "1.3.1").count("不该被"), 0),
-        ("取更早版本", extract(sample, "1.3.0"), "- 旧版本内容"),
-        ("取三段近亲", extract(sample, "1.3.11"), "- 不该被 1.3.1 吃掉"),
-        ("不存在版本", extract(sample, "9.9.9"), ""),
+        ("matches the current version", extract(sample, "1.3.1"), "- First entry\n- Second entry: LÖVE 11.5"),
+        ("does not run into the next version", extract(sample, "1.3.1").count("Old version entry"), 0),
+        ("does not match a longer version number", extract(sample, "1.3.1").count("Must not"), 0),
+        ("extracts an older version", extract(sample, "1.3.0"), "- Old version entry"),
+        ("extracts the longer version number", extract(sample, "1.3.11"), "- Must not be picked up by 1.3.1"),
+        ("returns nothing for an unknown version", extract(sample, "9.9.9"), ""),
     ]
     failed = 0
     for name, got, want in cases:
@@ -114,24 +114,24 @@ def main(argv: list[str]) -> int:
         args.pop(0)
 
     if not args or not args[0]:
-        print("用法: changelog_notes.py [--fallback] <version> [changelog] | --self-test", file=sys.stderr)
+        print("Usage: changelog_notes.py [--fallback] <version> [changelog] | --self-test", file=sys.stderr)
         return 2
 
     version = args[0]
     path = Path(args[1] if len(args) > 1 else "CHANGELOG.md")
 
     if not path.is_file():
-        print(f"找不到 {path}", file=sys.stderr)
+        print(f"{path} not found", file=sys.stderr)
         if fallback:
             print(fallback_text(version))
             return 0
         return 1
 
-    # 显式 UTF-8，跟 runner 的 locale 无关
+    # Explicit UTF-8, independent of the runner's locale
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        print(f"读不了 {path}: {exc}", file=sys.stderr)
+        print(f"Cannot read {path}: {exc}", file=sys.stderr)
         if fallback:
             print(fallback_text(version))
             return 0
@@ -139,7 +139,7 @@ def main(argv: list[str]) -> int:
 
     notes = extract(text, version)
     if not notes.strip():
-        print(f"{path} 里没有 v{version} 的章节", file=sys.stderr)
+        print(f"{path} has no section for v{version}", file=sys.stderr)
         if fallback:
             print(fallback_text(version))
             return 0

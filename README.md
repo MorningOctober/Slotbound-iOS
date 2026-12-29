@@ -1,110 +1,111 @@
-# SlotBound iOS 移植版
+# SlotBound iOS Port
 
-> **v1.0.4 全量移植测试仓库**（首个移植版 = v1.4.4）。游戏树来自 PC v1.0.4 官方改动包，已与 v1.0.3 基线合并并逐文件通过 `release_integrity_manifest.bin` 校验（2073/2073）。
-把 PC 游戏 SlotBound 搬到 iPhone 上玩。SlotBound 是一款老虎机肉鸽游戏（拉老虎机打怪、攒遗物、闯关），原本只有 PC 版，没有官方手游。这个项目把最新 PC 版（v1.0.4）的游戏包解出来，用 LÖVE 11.5 编译成未签名 IPA，在 iPhone 上用 LiveContainer 安装就能直接玩，存档、道具、关卡都和 PC 版一样，免费。
+> **v1.0.4 full port test repository** (first ported version = v1.4.4). The game tree comes from the official PC v1.0.4 update package, has been merged with the v1.0.3 baseline and verified file by file against `release_integrity_manifest.bin` (2073/2073).
 
-游戏版权归原作者 Optima Arch 所有，本项目是个人移植分享，仅供学习交流。仓库里哪些内容是本项目的、哪些是游戏原作者的、哪些是第三方依赖，以及各自的授权范围，见 [LICENSE](LICENSE)。
+This project brings the PC game SlotBound to the iPhone. SlotBound is a slot machine roguelike (spin the slots to fight monsters, collect relics and clear stages) that was only released for PC and has no official mobile version. This project unpacks the game package of the latest PC version (v1.0.4) and builds it into an unsigned IPA with LÖVE 11.5. Install it on an iPhone with LiveContainer and play right away. Saves, items and stages are the same as in the PC version, and it is free.
+
+The game is copyrighted by its original author, Optima Arch. This is a personal port, shared for learning and discussion only. See [LICENSE](LICENSE) for which parts of the repository belong to this project, which belong to the game's author, which are third-party dependencies, and the license terms of each.
 
 
-## 截图
+## Screenshots
 
-![游戏实机](docs/screenshot-game.jpg)
+![Gameplay](docs/screenshot-game.jpg)
 
-*游戏实机：老虎机 + 战斗画面，iPhone 横屏直接玩*
+*Gameplay: slot machine + battle view, played in landscape on an iPhone*
 
-![辅助面板](docs/screenshot-trainer.jpg)
+![Trainer panel](docs/screenshot-trainer.jpg)
 
-*辅助面板：SLOTBOUND 修改器（资源 / 老虎机 / 单位 / 商店），纯 Lua 后端，无需 JIT*
+*Trainer panel: SLOTBOUND Trainer (resources / slot machine / units / shop), pure Lua backend, no JIT required*
 
-## 安装方法
+## Installation
 
-1. 下载上面的 IPA 文件。
-2. 用 LiveContainer 打开 IPA 安装即可游玩。
+1. Download the IPA file from the releases.
+2. Open the IPA with LiveContainer, install it and play.
 
-## 触屏操作
+## Touch controls
 
-游戏原本是 PC 鼠标操作，触屏做了适配：
+The game was designed for a PC mouse, so touch controls were adapted:
 
-> **交互层定位：基本还原电脑鼠标交互** —— 触屏层不改游戏逻辑，只把触摸翻译成 PC 的鼠标事件（单击=左键、长按 0.38s=右键、长按拖=左键拖动、列表/升级树=滚轮、刻印吸收按钮长按=按住左键），除此之外游戏代码一行不动。
+> **Purpose of the interaction layer: reproduce PC mouse interaction as closely as possible.** The touch layer does not change game logic, it only translates touches into PC mouse events (tap = left button, 0.38 s long press = right button, long press and drag = left-button drag, lists/upgrade tree = scroll wheel, long press on the imprint absorb button = holding the left button). Apart from that, not a single line of game code is changed.
 
-- **长按士兵**：查看士兵详情（只对已选中的士兵生效，拖动士兵时不触发）。长按判定 0.38 秒。
-- **长按道具**：使用道具。
-- **购买道具 / 升级树升级 / 选择专职**：点一下悬浮到图标上，再点一下确定。
-- **列表**：拖动滚动。
-- **升级树**：拖动平移，双指放缩（仅升级树可用）。
-- **左上角 ESC 按钮**：返回，相当于键盘 Esc。
+- **Long press a soldier**: show the soldier's details (only works on a selected soldier and is not triggered while dragging). The long-press threshold is 0.38 seconds.
+- **Long press an item**: use the item.
+- **Buying items / upgrading in the upgrade tree / choosing a specialization**: tap once to hover over the icon, tap again to confirm.
+- **Lists**: drag to scroll.
+- **Upgrade tree**: drag to pan, pinch with two fingers to zoom (upgrade tree only).
+- **ESC button in the top-left corner**: go back, same as the Esc key on a keyboard.
 
-> 触屏操作按手游习惯做了适配：拖兵、点选都不受影响。如果你有更好的操作方案（手势、布局、交互都可以），欢迎在 Issues 里交流，觉得可行的会做到下一个版本里。
+> Touch controls follow common mobile game conventions; dragging soldiers and tap selection are not affected. If you have ideas for better controls (gestures, layout, interaction), feel free to discuss them in Issues. Workable ideas will go into the next version.
 
-## 游戏辅助（可选）
+## Trainer (optional)
 
-每个 release 里除了 IPA 还有一个辅助面板 dylib（NoJIT 版），游戏里改金币 / 旋转次数 / 水晶、调老虎机大奖、改单位属性。面板不改游戏文件，不注入不生效，删掉 dylib 就是原版游戏。
+Besides the IPA, each release includes a trainer panel dylib (NoJIT build) for changing gold / spins / essence, configuring slot machine jackpots and editing unit stats in the game. The panel does not modify game files and has no effect unless injected. Remove the dylib and you have the original game again.
 
-**LiveContainer（非越狱）用 NoJIT 版**：
+**For LiveContainer (non-jailbroken), use the NoJIT build**:
 
-1. 从 release 下载 `SlotboundTrainer-NoJIT.dylib`。
-2. 在 LiveContainer 里找到 SlotBound，把 dylib 放进它的 Tweaks 目录。
-3. 对 App 重新签名（Sign），再启动游戏。
-4. 游戏里出现悬浮骰子按钮，点开就是面板（资源 / 老虎机 / 单位 / 商店 / 存档五页）。
+1. Download `SlotboundTrainer-NoJIT.dylib` from the release.
+2. Find SlotBound in LiveContainer and put the dylib into its Tweaks folder.
+3. Re-sign the app (Sign), then launch the game.
+4. A floating dice button appears in the game. Tap it to open the panel (five tabs: Global / Slots / Units / Shop / Save).
 
-面板左上角显示的版本号（vX.Y.Z）由编译时注入，和 release 版本一致。`trainer_backend.lua` 是面板的后端逻辑（纯 Lua），已随 game.love 打进 IPA，不用另外装。
+The version number shown in the top-left corner of the panel (vX.Y.Z) is injected at compile time and matches the release version. `trainer_backend.lua` is the panel's backend logic (pure Lua). It is already packed into the IPA with game.love, so there is nothing else to install.
 
-## 版本对照
+## Version mapping
 
-| 移植版 | 基于 PC 版 | 说明 |
+| Port version | Based on PC version | Notes |
 |---|---|---|
-| v1.0 – v1.1.5 | v1.0.0 | 首批移植版 |
-| v1.2.0 – v1.3.5 | v1.0.2 | 游戏内容升级到官方 v1.0.2 |
-| v1.4.0 | v1.0.3 | 游戏内容升级到官方 v1.0.3 |
+| v1.0 – v1.1.5 | v1.0.0 | First port releases |
+| v1.2.0 – v1.3.5 | v1.0.2 | Game content updated to official v1.0.2 |
+| v1.4.0 | v1.0.3 | Game content updated to official v1.0.3 |
 
-每次发布的改动见 [CHANGELOG.md](CHANGELOG.md)。
+See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 
-## 项目结构
+## Project structure
 
-仓库根目录就是完整的游戏项目（解开的游戏包），不是一个黑盒 zip：
+The repository root is the complete game project (the unpacked game package), not a black-box zip:
 
 ```
 Slotbound-iOS/
-├── main.lua              # 垫片：iOS 适配（见下）
-├── real_main.luac        # 游戏原本的 main.lua（LuaJIT 字节码）
-├── conf.lua              # 游戏配置
-├── icon.png              # 应用图标
+├── main.lua              # Shim: iOS adaptation (see below)
+├── real_main.luac        # The game's original main.lua (LuaJIT bytecode)
+├── conf.lua              # Game configuration
+├── icon.png              # App icon
 ├── release.flag
 ├── @bootstrap
-├── src/                  # 游戏全部代码和资源
-│   ├── audio/            # 音效、音乐
-│   ├── data/             # 游戏数据
-│   ├── game/             # 游戏逻辑
-│   ├── language/         # 语言文件
-│   ├── sprites/          # 图片资源
-│   ├── ui/               # 界面
-│   └── ...               # 其余 2077 个文件
-├── trainer_backend.lua   # 游戏辅助：后端逻辑（纯 Lua，随游戏一起打包）
-├── assistant/            # 游戏辅助：原生面板
-│   ├── dylib/            # 面板源码 + 内嵌后端
+├── src/                  # All game code and assets
+│   ├── audio/            # Sound effects, music
+│   ├── data/             # Game data
+│   ├── game/             # Game logic
+│   ├── language/         # Language files
+│   ├── sprites/          # Image assets
+│   ├── ui/               # User interface
+│   └── ...               # The remaining 2077 files
+├── trainer_backend.lua   # Trainer: backend logic (pure Lua, packed with the game)
+├── assistant/            # Trainer: native panel
+│   ├── dylib/            # Panel source + embedded backend
 │   └── ...
 ├── tools/
-│   ├── verify_integrity.py  # CI 用的游戏完整性校验（对照游戏自带清单 + 垫片 pin）
-│   ├── shim.sha256          # 垫片层 pin（main.lua / real_main.luac / trainer_backend.lua / @bootstrap）
-│   ├── sync_backend.py      # 同步训练器后端三份拷贝（lua → dylib 内嵌版 → C 头文件）
-│   └── changelog_notes.py   # 从 CHANGELOG.md 提取 release 说明（不用 awk，macOS 上中文会炸）
+│   ├── verify_integrity.py  # Game integrity check used by CI (against the game's own manifest + shim pins)
+│   ├── shim.sha256          # Shim layer pins (main.lua / real_main.luac / trainer_backend.lua / @bootstrap)
+│   ├── sync_backend.py      # Syncs the three copies of the trainer backend (lua → embedded dylib copy → C header)
+│   └── changelog_notes.py   # Extracts release notes from CHANGELOG.md (no awk, it breaks on Chinese text on macOS)
 ├── README.md
 ├── CHANGELOG.md
-└── .github/workflows/    # 编译流水线
-    ├── ios.yml           # 打 IPA
-    └── assist.yml        # 打辅助面板 dylib
+└── .github/workflows/    # Build pipelines
+    ├── ios.yml           # Builds the IPA
+    └── assist.yml        # Builds the trainer panel dylib
 ```
 
-本地构建产物（`build/`、`.ipa`、`game.love`）不提交进仓库，只走 release assets。
+Local build output (`build/`, `.ipa`, `game.love`) is not committed to the repository and is only distributed as release assets.
 
-## 移植说明
+## Porting notes
 
-- 游戏数据来自 2026 年 11 月的 PC 最新版（2077 个文件），原先锁在加密容器 `Slotbound.dat`（SBDATA008）里，已逆向解出。
-- `main.lua` 是垫片，做了三件事：用纯 Lua 的 `ffi` 替代 Windows 原生的运气/保底系统（`SbLuck*` / `SbPity*`，游戏按基础概率运行，完全可玩）；用 `pcall` 包住 `jit.on/off`（iOS 没有 JIT，直接调会黑屏）；加上触屏适配（长按详情/使用、点按悬浮确认、拖动滚动/平移、升级树双指放缩、返回按钮）。
-- 韩文文件名已正确处理（UTF-8 标志），不会出现缺文件的问题。
-- 仓库里不含 Windows 启动器、Steam DLL、修改器等 PC 专属文件。
-- 66 个 `.lua` 文件是 LuaJIT 字节码（不是源码），在 GitHub 上打开会显示二进制；图片、音乐、配置文件可以直接浏览。
+- The game data comes from the latest PC version as of November 2026 (2077 files). It was originally locked in the encrypted container `Slotbound.dat` (SBDATA008) and has been extracted through reverse engineering.
+- `main.lua` is a shim that does three things: it replaces the native Windows luck/pity system (`SbLuck*` / `SbPity*`) with a pure Lua `ffi` (the game runs with base probabilities and is fully playable); it wraps `jit.on/off` in `pcall` (iOS has no JIT, calling them directly results in a black screen); and it adds touch support (long press for details/use, tap to hover and confirm, drag to scroll/pan, pinch zoom in the upgrade tree, back button).
+- Korean file names are handled correctly (UTF-8 flag), so no files go missing.
+- The repository does not contain PC-only files such as the Windows launcher, Steam DLLs or PC trainers.
+- 66 `.lua` files are LuaJIT bytecode (not source code) and show up as binary on GitHub. Images, music and configuration files can be viewed directly.
 
-只想手动编一次不发布：点 Actions → Build unsigned iOS IPA → Run workflow，编好在 Artifacts 里下载 `Slotbound-unsigned`（只有 IPA，不建 release）。
+To run a build manually without publishing: go to Actions → Build unsigned iOS IPA → Run workflow, then download `Slotbound-unsigned` from Artifacts (IPA only, no release is created).
 
-包名：`com.yakult00.slotbound`
+Bundle ID: `com.yakult00.slotbound`
