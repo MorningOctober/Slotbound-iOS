@@ -20,7 +20,7 @@ if len(entries) != declared:
     print(f"FAIL: manifest declares {declared} entries, found {len(entries)}")
     sys.exit(1)
 
-# 手势层补丁有意修改的受保护文件：不按 manifest 校验，改由 tools/shim.sha256 pin。
+# Protected files changed on purpose by the gesture layer patch: pinned in tools/shim.sha256 instead of checked against the manifest.
 EXEMPT_FROM_MANIFEST = {"src/ui/upgrade.lua"}
 
 bad = []
@@ -47,8 +47,8 @@ if bad:
     sys.exit(1)
 print(f"OK: all {declared} manifest files verified (sha256 + size)")
 
-# 垫片层 pin：main.lua / real_main.luac / trainer_backend.lua / @bootstrap
-# 不在游戏 manifest 里，靠 tools/shim.sha256 钉死。改动垫片后重新生成该文件。
+# Shim layer pins: main.lua / real_main.luac / trainer_backend.lua / @bootstrap
+# are not in the game manifest, so tools/shim.sha256 pins them. Regenerate that file after changing the shim.
 SHIM = os.path.join(ROOT, "tools", "shim.sha256")
 shim_bad = []
 shim_count = 0
