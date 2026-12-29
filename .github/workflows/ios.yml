@@ -1,7 +1,7 @@
 name: Build unsigned iOS IPA
 
 on:
-  # 打 tag 即发布：git tag v1.3.1 && git push origin v1.3.1
+  # Pushing a tag publishes a release: git tag v1.3.1 && git push origin v1.3.1
   push:
     tags:
       - 'v*'
@@ -10,9 +10,9 @@ on:
 permissions:
   contents: write
 
-# 构建按 ref 区分并发：不同 tag 互不取消，同 tag 重推才取消旧的。
-# （旧版用固定 group slotbound-ios，新 tag 会把旧 tag 的构建取消掉，
-# 而 assist 不受影响、照常发一个只有 dylib 的 release——P1-3 的根因。）
+# Concurrency is separated by ref: different tags do not cancel each other, only re-pushing the same tag does.
+# (The old fixed group slotbound-ios let a new tag cancel the build of the previous tag, while assist
+# kept running and published a release with only the dylib. This was the root cause of P1-3.)
 concurrency:
   group: slotbound-ios-${{ github.ref }}
   cancel-in-progress: true
@@ -34,19 +34,19 @@ jobs:
         with:
           fetch-depth: 0
 
-      # tag 必须是三段式版本号（vX.Y.Z）。两段式拦不住 v1.31 这种歧义，
-      # 只有三段式能把它当缺段拦掉；历史两段式 tag 已存在、不会重推，不受影响。
+      # Tags must be three-part version numbers (vX.Y.Z). Allowing two parts would let ambiguous tags such as v1.31 through;
+      # requiring three parts rejects them. Existing two-part tags will not be pushed again, so they are not affected.
       - name: Validate tag format
         if: github.ref_type == 'tag'
         run: |
           if ! [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "错误：tag 必须是三段式版本号，例如 v1.3.1。当前 tag：${GITHUB_REF_NAME}"
-            echo "版本号一律三段式（vX.Y.Z）。"
+            echo "Error: the tag must be a three-part version number, for example v1.3.1. Current tag: ${GITHUB_REF_NAME}"
+            echo "Version numbers always have three parts (vX.Y.Z)."
             exit 1
           fi
 
-      # 版本号一律从 tag 派生，不许硬编码。
-      # tag 推送：v1.3.1 -> 1.3.1；手动 dispatch：取最近的 tag，取不到则用 dev。
+      # The version is always derived from the tag and never hard-coded.
+      # Tag push: v1.3.1 -> 1.3.1; manual dispatch: use the latest tag, or dev if there is none.
       - name: Derive version from tag
         id: version
         run: |
@@ -70,11 +70,11 @@ jobs:
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "Version: $VERSION (build $BUILD)"
 
-      # 游戏完整性校验：用游戏自带的 release_integrity_manifest.bin
-      # 对 2072 个文件逐个比对 SHA-256 + 大小；另按 tools/shim.sha256
-      # 钉死垫片层（main.lua / real_main.luac / trainer_backend.lua / @bootstrap）。
-      # v1.1.4 黑屏事故（git 把 13 个文件 CRLF 改成 LF）在这里就会被拦下，
-      # 不再靠用户真机发现。
+      # Game integrity check: compares the SHA-256 and size of 2072 files with the game's own
+      # release_integrity_manifest.bin. The shim layer (main.lua / real_main.luac /
+      # trainer_backend.lua / @bootstrap) is pinned in tools/shim.sha256.
+      # This catches problems like the v1.1.4 black screen (git converted 13 files from CRLF to LF)
+      # before users run into them on a device.
       - name: Verify game file integrity
         run: python3 tools/verify_integrity.py .
 
@@ -99,14 +99,14 @@ jobs:
           PYEOF
           ls -lh game.love
 
-      # 包内容断言：只看仓库文件不够，verify_integrity 比对的是磁盘上的文件，
-      # 打包时漏了文件它拦不住。这里直接断言打出来的 game.love。
-      # 数字按当前游戏版本（PC v1.0.2）：src/ 2071 个文件
-      # （2069 个 manifest 条目 + release_integrity.lua + manifest 本身），
-      # 总条目 2078 = 2071 + 7 个根文件
-      # （main.lua / real_main.luac / conf.lua / icon.png /
-      #  trainer_backend.lua / release.flag / @bootstrap）。
-      # 游戏更新后数字会变，改这里。
+      # Package contents check: verify_integrity only compares files on disk,
+      # so it cannot detect files missing from the package. This step checks the built game.love itself.
+      # Numbers for the current game version (PC v1.0.2): 2071 files in src/
+      # (2069 manifest entries + release_integrity.lua + the manifest itself),
+      # 2078 entries in total = 2071 + 7 root files
+      # (main.lua / real_main.luac / conf.lua / icon.png /
+      #  trainer_backend.lua / release.flag / @bootstrap).
+      # Update the numbers here when the game is updated.
       - name: Assert game.love contents
         run: |
           set -euo pipefail
@@ -152,8 +152,8 @@ jobs:
           unzip -q love-ios-source.zip
           test -d "love-${LOVE_VERSION}-ios-source/platform/xcode/love.xcodeproj"
 
-      # ---- 锁定纯横屏：编译期写进 love 二进制，等价于 SDL_IOS_ORIENTATIONS 环境变量 ----
-      # 只改源码不改二进制偏移；Xcode/SDK 升级不影响；重签名后仍然生效。
+      # ---- Lock landscape: compiled into the love binary, equivalent to the SDL_IOS_ORIENTATIONS environment variable ----
+      # Changes the source, not binary offsets, so it survives Xcode/SDK updates and re-signing.
       - name: Lock landscape orientation (SDL hint)
         run: |
           set -euo pipefail
@@ -166,7 +166,7 @@ jobs:
           assert s.count(needle) == 1, "main() anchor not found"
           inject = needle + (
               "#ifdef LOVE_IOS\n"
-              "\t/* SlotBound: 纯横屏，必须在 SDL 建窗之前设置 */\n"
+              "\t/* SlotBound: landscape only, must be set before SDL creates the window */\n"
               "\tSDL_SetHintWithPriority(SDL_HINT_ORIENTATIONS, \"LandscapeLeft LandscapeRight\", SDL_HINT_OVERRIDE);\n"
               "#endif\n"
           )
@@ -175,8 +175,8 @@ jobs:
           grep -n "SDL_HINT_ORIENTATIONS" src/love.cpp
           grep -n "int main(int argc, char \*\*argv)" src/love.cpp
 
-      # ---- 原生存档面板：直接在 ios.mm 的 love::ios::openURL 里拦 slotbound:// ----
-      # 不注册 scheme、不改 Info.plist；系统文件面板由 UIKit 弹，dylib 只作兜底。
+      # ---- Native save panel: intercept slotbound:// directly in love::ios::openURL in ios.mm ----
+      # No scheme registration, no Info.plist changes. UIKit opens the system file panel; the dylib is only a fallback.
       - name: Add native save dialog (openURL hook)
         run: |
           set -euo pipefail
@@ -202,19 +202,19 @@ jobs:
           APP="love-${LOVE_VERSION}-ios-source/platform/xcode/build/Release-iphoneos/love.app"
           test -n "$APP"
           cp game.love "$APP/game.love"
-          # ---- 许可证随包分发：第三方字体/库要求分发时附带全文 ----
+          # ---- Ship the licenses with the app: third-party fonts/libraries require the full license text ----
           cp LICENSE "$APP/LICENSE"
           mkdir -p "$APP/licenses"
           cp licenses/*.txt "$APP/licenses/"
-          # ---- 正版图标：用游戏原始 App 的图标重建（LÖVE 模板默认图标必须换掉）----
-          # 源图 icon.png 是仓库里的 256x256 图标，由它生成各尺寸
+          # ---- Original icon: rebuild from the original app icon (the default LÖVE template icon must be replaced) ----
+          # The source is the 256x256 icon.png in the repository; all sizes are generated from it
           sips -z 120 120 icon.png --out "$APP/iOS AppIcon60x60@2x.png" >/dev/null
           sips -z 180 180 icon.png --out "$APP/iOS AppIcon60x60@3x.png" >/dev/null
           sips -z 76  76  icon.png --out "$APP/iOS AppIcon76x76~ipad.png" >/dev/null
           sips -z 152 152 icon.png --out "$APP/iOS AppIcon76x76@2x~ipad.png" >/dev/null
           sips -z 167 167 icon.png --out "$APP/iOS AppIcon83.5x83.5@2x~ipad.png" >/dev/null
-          # Assets.car 里是 LÖVE 模板的图标，留着它 iOS 会优先用旧的 → 直接删掉，
-          # 并把 CFBundleIconName 去掉，让系统回落到 CFBundleIconFiles 的 PNG
+          # Assets.car contains the LÖVE template icon, and iOS would prefer it over ours, so delete it
+          # and remove CFBundleIconName so that the system falls back to the PNGs in CFBundleIconFiles
           rm -f "$APP/Assets.car"
           /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName" "$APP/Info.plist" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconName" "$APP/Info.plist" 2>/dev/null || true
@@ -229,7 +229,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ steps.version.outputs.build }}" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$APP/Info.plist" || true
           /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$APP/Info.plist" || true
-          # ---- 强制横屏启动：只留横屏方向，修竖屏启动 bug ----
+          # ---- Force landscape at launch: keep only landscape orientations, fixes the portrait launch bug ----
           /usr/libexec/PlistBuddy -c "Delete :UISupportedInterfaceOrientations" "$APP/Info.plist" || true
           /usr/libexec/PlistBuddy -c "Add :UISupportedInterfaceOrientations array" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Add :UISupportedInterfaceOrientations:0 string UIInterfaceOrientationLandscapeLeft" "$APP/Info.plist"
@@ -257,9 +257,9 @@ jobs:
             echo "game_sha256=$(shasum -a 256 game.love | awk '{print $1}')"
           } > BUILD-METADATA.txt
 
-      # NoJIT 面板 dylib：随版本一起构建，发布时自动挂到版本 Release 上。
-      # 只产 NoJIT：要 JIT 的 SlotboundTrainer.dylib 已停用
-      # （游戏包内置 trainer_backend.lua 后台，不再需要内存 hook 版）。
+      # NoJIT panel dylib: built with every version and attached to the version release when publishing.
+      # Only the NoJIT dylib is built: SlotboundTrainer.dylib, which needs JIT, has been discontinued
+      # (the game package includes trainer_backend.lua, so the memory hook build is no longer needed).
       - name: Build SlotboundTrainer-NoJIT.dylib
         run: |
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
@@ -286,14 +286,14 @@ jobs:
             BUILD-METADATA.txt
             game.love.sha256
 
-      # 提取器自测：BSD awk 在 C locale 下处理中文会炸（v1.3.1 那次 tag 发布翻车的原因），
-      # 换成 Python 实现后在这里跑一遍固定用例，防止以后又被换回去。
+      # Extractor self-test: BSD awk fails on Chinese text in the C locale (this broke the v1.3.1 tag release).
+      # Run fixed test cases against the Python version so that nobody switches back to awk unnoticed.
       - name: Changelog extractor self-test
         run: python3 tools/changelog_notes.py --self-test
 
-  # 发布是独立 job：与 assist.yml 的 publish job 共用同一 concurrency 组，
-  # 串行化对同一 release 的操作（一个先建 release，另一个再传）。
-  # cancel-in-progress 必须 false——否则两个 publish job 会互相取消。
+  # Publishing is a separate job. It shares a concurrency group with the publish job in assist.yml,
+  # so operations on the same release run one after another (one creates the release, the other uploads to it).
+  # cancel-in-progress must be false, otherwise the two publish jobs would cancel each other.
   publish:
     name: Publish IPA release
     needs: build
@@ -316,9 +316,9 @@ jobs:
         with:
           name: Slotbound-unsigned
 
-      # 只在 tag 推送时发布。release 含 IPA + NoJIT dylib（.love 已包在 IPA 里，不再单独发）。
-      # 与 assist.yml 共用同一 release：先建后传，建失败说明已存在，改传。
-      # release notes 优先取 CHANGELOG.md 里对应版本的章节，取不到用默认文案。
+      # Publish only on tag pushes. The release contains the IPA and the NoJIT dylib (.love is already inside the IPA).
+      # Shares the release with assist.yml: try to create it first; if that fails, it already exists, so upload instead.
+      # Release notes come from the matching section in CHANGELOG.md, or from the default text if there is none.
       - name: Publish release (tag only)
         env:
           GH_TOKEN: ${{ github.token }}
